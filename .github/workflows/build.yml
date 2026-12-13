@@ -826,10 +826,10 @@ jobs:
            if(!r.ok){const e=new Error(j.error?.message||'HTTP '+r.status);e.code=r.status;throw e}
            return get(j).trim()||'(रिकामं उत्तर आलं)'}
           async function callApi(key,m){
-           const gem=!key.startsWith('sk-'),models=gem?[...new Set([cfg().model,'gemini-3.5-flash-lite','gemini-3.8-flash'])]:[null];let last;
+           const gem=!key.startsWith('sk-'),models=gem?[...new Set([cfg().model,'gemini-3.5-flash-lite','gemini-3.1-flash-lite','gemini-3.8-flash'])]:[null];let last;
            for(const md of models){gemModel=md;
-            try{try{return await call(key,m,true)}catch(e){if([400,403,404].includes(e.code))return await call(key,m,false);throw e}}
-            catch(e){last=e;if(!(gem&&(e.code===404||/no longer available|not found|not supported/i.test(e.message))))throw e}}
+            try{try{return await call(key,m,true)}catch(e){if([400,403,404,429].includes(e.code))return await call(key,m,false);throw e}}
+            catch(e){last=e;if(!(gem&&(e.code===404||e.code===429||/no longer available|not found|not supported/i.test(e.message))))throw e}}
            throw last}
           async function ask(q){
            if(!power||!q.trim())return;chats++;$('#barTxt').textContent='"'+q+'"';
@@ -839,7 +839,7 @@ jobs:
            show('…');hist.push({role:'user',content:q});
            const m=hist.slice(-12);while(m.length&&m[0].role!=='user')m.shift();
            try{const a=await callApi(key,m);hist.push({role:'assistant',content:a});saveHist();show(a);speak(a)}
-           catch(e){hist.pop();show('Error: '+e.message);notify('AI error: '+e.message.slice(0,50));if(clapMode)setTimeout(startClap,500)}}
+           catch(e){hist.pop();show(e.code===429?'Sir, Gemini ची मोफत मर्यादा (quota) संपली आहे. थोड्या वेळाने पुन्हा प्रयत्न करा, किंवा Settings मध्ये दुसरी API key टाका.':'Error: '+e.message);notify('AI error: '+e.message.slice(0,50));if(clapMode)setTimeout(startClap,500)}}
           $('#cmd').addEventListener('keydown',e=>{if(e.key==='Enter'){const v=e.target.value;e.target.value='';ask(v)}});
           $('#reply').onclick=e=>{if(e.target.tagName==='A')return;$('#reply').style.display='none';stopTTS()};
           chips();
@@ -858,7 +858,7 @@ jobs:
           window.nativeListenStart=()=>setListen(true);
           window.nativeListenEnd=()=>setListen(false);
           window.nativeResult=t=>{setListen(false);ask(t)};
-          window.nativeError=c=>{setListen(false);notify('ऐकू आलं नाही ('+c+')');if(clapMode)setTimeout(startClap,500)};
+          window.nativeError=c=>{setListen(false);notify(c=='7'||c=='6'?'काही ऐकू आलं नाही, पुन्हा बोला':'ऐकू आलं नाही ('+c+')');if(clapMode)setTimeout(startClap,500)};
           window.nativeSpeakDone=()=>afterSpeech();
           window.nativeClap=()=>{clapRun=false;onClap()};
           window.nativeClapDenied=()=>{clapRun=false;clapMode=false;chips();notify('टाळीसाठी माइक परवानगी द्या')};
