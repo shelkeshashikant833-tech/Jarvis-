@@ -55,8 +55,8 @@ jobs:
                   applicationId = "com.jarvis.assistant"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "2.0"
+                  versionCode = 4
+                  versionName = "2.2"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -75,6 +75,14 @@ jobs:
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+              <uses-permission android:name="android.permission.READ_CONTACTS" />
+              <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+              <uses-permission android:name="android.permission.READ_CALL_LOG" />
+              <uses-permission android:name="android.permission.CALL_PHONE" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
               <queries>
                   <intent>
@@ -82,6 +90,13 @@ jobs:
                   </intent>
                   <intent>
                       <action android:name="android.intent.action.TTS_SERVICE" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
                   </intent>
               </queries>
 
@@ -100,6 +115,21 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+
+                  <service
+                      android:name=".JarvisListener"
+                      android:exported="true"
+                      android:label="Jarvis AI"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService" />
+                      </intent-filter>
+                  </service>
+
+                  <service
+                      android:name=".JarvisVoiceService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
               </application>
           </manifest>
           EOF_JARVIS
@@ -123,6 +153,10 @@ jobs:
           import android.media.ToneGenerator
           import android.net.Uri
           import android.os.BatteryManager
+          import android.content.pm.ResolveInfo
+          import android.os.Build
+          import android.provider.MediaStore
+          import android.provider.Settings
           import android.os.Bundle
           import android.os.Handler
           import android.os.Looper
@@ -212,6 +246,14 @@ jobs:
 
               override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
                   super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (requestCode == 4) {
+                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startWake()
+                      return
+                  }
+                  if (requestCode == 3) {
+                      if (!hasAccess()) startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                      return
+                  }
                   val ok = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
                   if (ok) pendingMic?.invoke() else js(pendingDeny)
                   pendingMic = null
@@ -250,7 +292,7 @@ jobs:
                   withMic("window.nativeError&&nativeError('permission')") {
                       clapRunning = false
                       if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                          js("window.nativeError&&nativeError('unavailable')")
+                          dialogListen(lang)
                           return@withMic
                       }
                       recognizer?.destroy()
@@ -262,7 +304,10 @@ jobs:
                           override fun onRmsChanged(rmsdB: Float) {}
                           override fun onBufferReceived(buffer: ByteArray?) {}
                           override fun onEndOfSpeech() { js("window.nativeListenEnd&&nativeListenEnd()") }
-                          override fun onError(error: Int) { js("window.nativeError&&nativeError('$error')") }
+                          override fun onError(error: Int) {
+                              if (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) js("window.nativeError&&nativeError('6')")
+                              else dialogListen(lang)   // दुसरी चूक आली तर Google चं बोलण्याचं डायलॉग उघडतो
+                          }
                           override fun onResults(results: Bundle?) {
                               val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
                               if (!text.isNullOrBlank()) js("window.nativeResult&&nativeResult(" + JSONObject.quote(text) + ")")
@@ -274,6 +319,11 @@ jobs:
                       val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                           putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                           putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+                          putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+                          putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                          putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                          putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+                          putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
                       }
                       r.startListening(i)
                   }
@@ -335,13 +385,130 @@ jobs:
                   }
               }
 
+              // ---------------- Google चं बोलण्याचं डायलॉग (पर्यायी मार्ग) ----------------
+              private fun dialogListen(lang: String) {
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+                      putExtra(RecognizerIntent.EXTRA_PROMPT, "Jarvis…")
+                  }
+                  try {
+                      startActivityForResult(i, 77)
+                  } catch (e: Exception) {
+                      js("window.nativeError&&nativeError('nodialog')")
+                  }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 77) {
+                      val t = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+                      if (resultCode == RESULT_OK && !t.isNullOrBlank()) js("window.nativeResult&&nativeResult(" + JSONObject.quote(t) + ")")
+                      else js("window.nativeError&&nativeError('cancel')")
+                  }
+              }
+
+              // ---------------- कोणतंही app उघडणं ----------------
+              private val appAliases = listOf(
+                  Pair(listOf("whatsapp", "व्हॉट्स", "व्हाट्स", "वॉट्स", "वाट्स"), "com.whatsapp"),
+                  Pair(listOf("youtube", "यूट्यूब", "युट्यूब", "यु ट्यूब"), "com.google.android.youtube"),
+                  Pair(listOf("instagram", "इंस्टा", "इन्स्टा"), "com.instagram.android"),
+                  Pair(listOf("facebook", "फेसबुक"), "com.facebook.katana"),
+                  Pair(listOf("telegram", "टेलिग्राम", "टेलीग्राम"), "org.telegram.messenger"),
+                  Pair(listOf("chrome", "क्रोम"), "com.android.chrome"),
+                  Pair(listOf("gmail", "जीमेल"), "com.google.android.gm"),
+                  Pair(listOf("maps", "मॅप", "मैप", "नकाशा"), "com.google.android.apps.maps"),
+                  Pair(listOf("play store", "प्ले स्टोअर", "प्ले स्टोर"), "com.android.vending"),
+                  Pair(listOf("spotify", "स्पॉटिफाय"), "com.spotify.music"),
+                  Pair(listOf("snapchat", "स्नॅपचॅट"), "com.snapchat.android")
+              )
+
+              private fun openApp(spoken: String): String {
+                  val q = spoken.lowercase(Locale.ROOT)
+                  for ((keys, pkg) in appAliases) {
+                      if (keys.any { q.contains(it) }) {
+                          val i = packageManager.getLaunchIntentForPackage(pkg)
+                          if (i != null && launch(i)) return keys[0]
+                      }
+                  }
+                  if (q.contains("camera") || q.contains("कॅमेरा") || q.contains("कैमरा")) {
+                      if (launch(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA))) return "Camera"
+                  }
+                  if (q.contains("settings") || q.contains("सेटिंग")) {
+                      if (launch(Intent(Settings.ACTION_SETTINGS))) return "Settings"
+                  }
+                  // फोनमध्ये इन्स्टॉल केलेल्या सर्व app च्या नावांमधून शोधतो
+                  val pm = packageManager
+                  val list = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                  var best: ResolveInfo? = null
+                  var bestLen = 0
+                  for (r in list) {
+                      val label = r.loadLabel(pm).toString().lowercase(Locale.ROOT)
+                      if (label.length >= 3 && q.contains(label) && label.length > bestLen) {
+                          best = r
+                          bestLen = label.length
+                      }
+                  }
+                  if (best != null) {
+                      val i = pm.getLaunchIntentForPackage(best.activityInfo.packageName)
+                      if (i != null && launch(i)) return best.loadLabel(pm).toString()
+                  }
+                  return ""
+              }
+
+              // ---------------- कॉल / मेसेज सांगण्याची सेटिंग ----------------
+              private fun prefs() = getSharedPreferences("jarvis", Context.MODE_PRIVATE)
+
+              private fun hasAccess(): Boolean =
+                  Settings.Secure.getString(contentResolver, "enabled_notification_listeners")?.contains(packageName) == true
+
+              private fun setAlerts(on: Boolean) {
+                  prefs().edit().putBoolean("alerts", on).apply()
+                  if (!on) return
+                  val miss = listOf(
+                      Manifest.permission.READ_CONTACTS,
+                      Manifest.permission.READ_PHONE_STATE,
+                      Manifest.permission.READ_CALL_LOG
+                  ).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+                  if (miss.isNotEmpty()) requestPermissions(miss.toTypedArray(), 3)
+                  else if (!hasAccess()) startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+              }
+
+              // ---------------- "जार्विस" म्हटल्यावर चालणारी सेवा ----------------
+              private fun setWake(on: Boolean) {
+                  prefs().edit().putBoolean("wake", on).apply()
+                  if (!on) {
+                      stopService(Intent(this, JarvisVoiceService::class.java))
+                      return
+                  }
+                  val need = mutableListOf(
+                      Manifest.permission.RECORD_AUDIO,
+                      Manifest.permission.READ_CONTACTS,
+                      Manifest.permission.CALL_PHONE
+                  )
+                  if (Build.VERSION.SDK_INT >= 33) need.add(Manifest.permission.POST_NOTIFICATIONS)
+                  val miss = need.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+                  if (miss.isNotEmpty()) requestPermissions(miss.toTypedArray(), 4) else startWake()
+              }
+
+              private fun startWake() {
+                  val i = Intent(this, JarvisVoiceService::class.java)
+                  if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+                  if (!Settings.canDrawOverlays(this)) {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  }
+              }
+
               override fun onPause() {
                   super.onPause()
                   clapRunning = false   // Android पार्श्वभूमीत माइक बंद करतो
+                  JarvisVoiceService.paused = false
               }
 
               override fun onResume() {
                   super.onResume()
+                  JarvisVoiceService.paused = true   // HUD उघडी असताना background सेवा थांबते
                   js("window.nativeResume&&nativeResume()")
               }
 
@@ -426,7 +593,776 @@ jobs:
                       }
                   }
 
+                  @JavascriptInterface fun openApp(spoken: String): String = this@MainActivity.openApp(spoken)
+                  @JavascriptInterface fun alertsOn(): Boolean = prefs().getBoolean("alerts", true) && hasAccess()
+                  @JavascriptInterface fun alerts(on: Boolean) { runOnUiThread { setAlerts(on) } }
+                  @JavascriptInterface fun setLang(lang: String) { prefs().edit().putString("lang", lang).apply() }
+
+                  @JavascriptInterface fun wake(on: Boolean) { runOnUiThread { setWake(on) } }
+                  @JavascriptInterface fun wakeOn(): Boolean = prefs().getBoolean("wake", false)
+                  @JavascriptInterface fun setConfig(key: String, model: String, lang: String) {
+                      prefs().edit().putString("key", key).putString("model", model).putString("lang", lang).apply()
+                  }
+
                   @JavascriptInterface fun quit() { runOnUiThread { finish() } }
+              }
+          }
+          EOF_JARVIS
+          cat > app/src/main/java/com/jarvis/assistant/JarvisListener.kt <<'EOF_JARVIS'
+          package com.jarvis.assistant
+
+          import android.Manifest
+          import android.app.Notification
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.ContactsContract
+          import android.service.notification.NotificationListenerService
+          import android.service.notification.StatusBarNotification
+          import android.speech.tts.TextToSpeech
+          import android.telephony.TelephonyManager
+          import java.util.Locale
+
+          // App बंद असतानाही चालतो: येणारे कॉल आणि मेसेज (WhatsApp, SMS, Telegram...) बोलून सांगतो.
+          class JarvisListener : NotificationListenerService(), TextToSpeech.OnInitListener {
+
+              private val h = Handler(Looper.getMainLooper())
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+              private val pending = mutableListOf<String>()
+              private var lastKey = ""
+              private var lastCallAt = 0L
+              private var callScheduled = false
+              private var pendingName: String? = null
+              private var registered = false
+
+              private val chatApps = setOf(
+                  "com.whatsapp", "com.whatsapp.w4b", "org.telegram.messenger", "com.instagram.android",
+                  "com.facebook.orca", "com.google.android.apps.messaging", "com.samsung.android.messaging",
+                  "com.android.mms", "org.thoughtcrime.securesms"
+              )
+
+              private val phoneReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(c: Context, i: Intent) {
+                      if (i.getStringExtra(TelephonyManager.EXTRA_STATE) == TelephonyManager.EXTRA_STATE_RINGING) {
+                          @Suppress("DEPRECATION")
+                          val num = i.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
+                          scheduleCall(if (num.isNullOrBlank()) null else (contactName(num) ?: num))
+                      }
+                  }
+              }
+
+              private fun prefs() = getSharedPreferences("jarvis", Context.MODE_PRIVATE)
+              private fun lang() = prefs().getString("lang", "mr-IN") ?: "mr-IN"
+              private fun idx() = when (lang()) { "mr-IN" -> 0; "hi-IN" -> 1; else -> 2 }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  tts = TextToSpeech(this, this)
+              }
+
+              override fun onInit(status: Int) {
+                  if (status == TextToSpeech.SUCCESS) {
+                      ttsReady = true
+                      pending.toList().forEach { say(it) }
+                      pending.clear()
+                  }
+              }
+
+              override fun onListenerConnected() {
+                  super.onListenerConnected()
+                  if (!registered) {
+                      val f = IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED)
+                      if (Build.VERSION.SDK_INT >= 33) registerReceiver(phoneReceiver, f, Context.RECEIVER_EXPORTED)
+                      else registerReceiver(phoneReceiver, f)
+                      registered = true
+                  }
+              }
+
+              override fun onListenerDisconnected() {
+                  super.onListenerDisconnected()
+                  if (registered) {
+                      try { unregisterReceiver(phoneReceiver) } catch (e: Exception) {}
+                      registered = false
+                  }
+              }
+
+              override fun onDestroy() {
+                  if (registered) {
+                      try { unregisterReceiver(phoneReceiver) } catch (e: Exception) {}
+                      registered = false
+                  }
+                  tts?.shutdown()
+                  super.onDestroy()
+              }
+
+              private fun contactName(num: String): String? {
+                  if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return null
+                  try {
+                      val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(num))
+                      contentResolver.query(uri, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null)?.use {
+                          if (it.moveToFirst()) return it.getString(0)
+                      }
+                  } catch (e: Exception) {}
+                  return null
+              }
+
+              // एकाच कॉलसाठी दोन-तीन सूचना येतात; थोडं थांबून एकदाच सांगतो
+              private fun scheduleCall(name: String?) {
+                  if (!prefs().getBoolean("alerts", true)) return
+                  if (name != null) pendingName = name
+                  if (callScheduled) return
+                  callScheduled = true
+                  h.postDelayed({
+                      callScheduled = false
+                      val n = pendingName
+                      pendingName = null
+                      val now = System.currentTimeMillis()
+                      if (now - lastCallAt < 8000) return@postDelayed
+                      lastCallAt = now
+                      say(
+                          when (idx()) {
+                              0 -> if (n == null) "तुम्हाला कॉल येत आहे" else "तुम्हाला $n चा कॉल येत आहे"
+                              1 -> if (n == null) "आपको कॉल आ रहा है" else "$n का कॉल आ रहा है"
+                              else -> if (n == null) "Incoming call" else "Incoming call from $n"
+                          }
+                      )
+                  }, 900)
+              }
+
+              override fun onNotificationPosted(sbn: StatusBarNotification) {
+                  if (!prefs().getBoolean("alerts", true)) return
+                  if (sbn.packageName == packageName) return
+                  val n = sbn.notification ?: return
+
+                  if (n.category == Notification.CATEGORY_CALL) {
+                      if (n.fullScreenIntent != null) {
+                          scheduleCall(n.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
+                      }
+                      return
+                  }
+                  if ((n.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+                  if ((n.flags and Notification.FLAG_ONGOING_EVENT) != 0) return
+                  val isMsg = n.category == Notification.CATEGORY_MESSAGE || sbn.packageName in chatApps
+                  if (!isMsg) return
+
+                  val ex = n.extras
+                  val title = ex.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+                  val text = (ex.getCharSequence(Notification.EXTRA_TEXT) ?: ex.getCharSequence(Notification.EXTRA_BIG_TEXT))
+                      ?.toString()?.trim().orEmpty()
+                  if (title.isEmpty() && text.isEmpty()) return
+                  val key = sbn.packageName + "|" + title + "|" + text
+                  if (key == lastKey) return
+                  lastKey = key
+
+                  val body = text.take(160)
+                  say(
+                      when (idx()) {
+                          0 -> if (title.isEmpty()) "नवीन संदेश आला: $body" else "$title कडून संदेश आला: $body"
+                          1 -> if (title.isEmpty()) "नया संदेश आया: $body" else "$title का संदेश आया: $body"
+                          else -> if (title.isEmpty()) "New message: $body" else "Message from $title: $body"
+                      }
+                  )
+              }
+
+              private fun say(text: String) {
+                  val e = tts
+                  if (!ttsReady || e == null) {
+                      pending.add(text)
+                      return
+                  }
+                  e.setLanguage(Locale.forLanguageTag(lang()))
+                  e.speak(text, TextToSpeech.QUEUE_ADD, null, "jarvis" + System.nanoTime())
+              }
+          }
+          EOF_JARVIS
+          cat > app/src/main/java/com/jarvis/assistant/Util.kt <<'EOF_JARVIS'
+          package com.jarvis.assistant
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.net.Uri
+          import android.provider.AlarmClock
+          import android.provider.ContactsContract
+          import android.provider.MediaStore
+          import android.provider.Settings
+          import java.util.Locale
+
+          // MainActivity शिवाय (app बंद असताना) चालणारी फोनची कामे
+          object Util {
+
+              fun launch(c: Context, i: Intent): Boolean = try {
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  c.startActivity(i)
+                  true
+              } catch (e: Exception) {
+                  false
+              }
+
+              fun view(c: Context, url: String) = launch(c, Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+
+              fun timer(c: Context, secs: Int) = launch(
+                  c, Intent(AlarmClock.ACTION_SET_TIMER)
+                      .putExtra(AlarmClock.EXTRA_LENGTH, secs)
+                      .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+              )
+
+              fun alarm(c: Context, h: Int, m: Int) = launch(
+                  c, Intent(AlarmClock.ACTION_SET_ALARM)
+                      .putExtra(AlarmClock.EXTRA_HOUR, h)
+                      .putExtra(AlarmClock.EXTRA_MINUTES, m)
+                      .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+              )
+
+              fun torch(c: Context, on: Boolean): Boolean = try {
+                  val cm = c.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                  val id = cm.cameraIdList.firstOrNull {
+                      cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                  }
+                  if (id == null) false else { cm.setTorchMode(id, on); true }
+              } catch (e: Exception) {
+                  false
+              }
+
+              fun strip(q: String, trg: List<String>, stop: Set<String>): String =
+                  q.split(Regex("\\s+")).filter { t -> t.isNotBlank() && t !in stop && trg.none { t.startsWith(it) } }
+                      .joinToString(" ")
+
+              // नावावरून फोन नंबर शोधतो (मराठी प्रत्यय "ला/ना" थोडे कापून पुन्हा प्रयत्न करतो)
+              fun contactNumber(c: Context, name: String): String? {
+                  if (c.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return null
+                  val n0 = name.trim()
+                  if (n0.length < 2) return null
+                  for (cut in 0..2) {
+                      val n = n0.dropLast(cut)
+                      if (n.length < 2) break
+                      try {
+                          c.contentResolver.query(
+                              ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                              arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                              ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?",
+                              arrayOf("%$n%"), null
+                          )?.use { if (it.moveToFirst()) return it.getString(0) }
+                      } catch (e: Exception) {}
+                  }
+                  return null
+              }
+
+              fun call(c: Context, num: String): Boolean {
+                  val direct = c.checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+                  return launch(c, Intent(if (direct) Intent.ACTION_CALL else Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(num))))
+              }
+
+              private val aliases = listOf(
+                  Pair(listOf("whatsapp", "व्हॉट्स", "व्हाट्स", "वॉट्स", "वाट्स"), "com.whatsapp"),
+                  Pair(listOf("youtube", "यूट्यूब", "युट्यूब", "यु ट्यूब"), "com.google.android.youtube"),
+                  Pair(listOf("instagram", "इंस्टा", "इन्स्टा"), "com.instagram.android"),
+                  Pair(listOf("facebook", "फेसबुक"), "com.facebook.katana"),
+                  Pair(listOf("telegram", "टेलिग्राम", "टेलीग्राम"), "org.telegram.messenger"),
+                  Pair(listOf("chrome", "क्रोम"), "com.android.chrome"),
+                  Pair(listOf("gmail", "जीमेल"), "com.google.android.gm"),
+                  Pair(listOf("maps", "मॅप", "मैप", "नकाशा"), "com.google.android.apps.maps"),
+                  Pair(listOf("play store", "प्ले स्टोअर", "प्ले स्टोर"), "com.android.vending"),
+                  Pair(listOf("spotify", "स्पॉटिफाय"), "com.spotify.music"),
+                  Pair(listOf("snapchat", "स्नॅपचॅट"), "com.snapchat.android")
+              )
+
+              fun openApp(c: Context, spoken: String): String {
+                  val q = spoken.lowercase(Locale.ROOT)
+                  val pm = c.packageManager
+                  for ((keys, pkg) in aliases) {
+                      if (keys.any { q.contains(it) }) {
+                          val i = pm.getLaunchIntentForPackage(pkg)
+                          if (i != null && launch(c, i)) return keys[0]
+                      }
+                  }
+                  if (q.contains("camera") || q.contains("कॅमेरा") || q.contains("कैमरा")) {
+                      if (launch(c, Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA))) return "Camera"
+                  }
+                  if (q.contains("settings") || q.contains("सेटिंग")) {
+                      if (launch(c, Intent(Settings.ACTION_SETTINGS))) return "Settings"
+                  }
+                  val list = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                  var bestPkg: String? = null
+                  var bestLabel = ""
+                  for (r in list) {
+                      val label = r.loadLabel(pm).toString()
+                      if (label.length >= 3 && q.contains(label.lowercase(Locale.ROOT)) && label.length > bestLabel.length) {
+                          bestLabel = label
+                          bestPkg = r.activityInfo.packageName
+                      }
+                  }
+                  if (bestPkg != null) {
+                      val i = pm.getLaunchIntentForPackage(bestPkg)
+                      if (i != null && launch(c, i)) return bestLabel
+                  }
+                  return ""
+              }
+          }
+          EOF_JARVIS
+          cat > app/src/main/java/com/jarvis/assistant/JarvisVoiceService.kt <<'EOF_JARVIS'
+          package com.jarvis.assistant
+
+          import android.Manifest
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.pm.ServiceInfo
+          import android.media.AudioManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          private class ApiEx(val code: Int, msg: String) : Exception(msg)
+
+          // "जार्विस ..." म्हटल्यावर फोन लॉक असतानाही ऐकून काम करणारी सेवा
+          class JarvisVoiceService : Service(), TextToSpeech.OnInitListener {
+
+              companion object {
+                  @Volatile var paused = false   // HUD स्क्रीन उघडी असताना सेवा थांबते (माइक एकच)
+              }
+
+              private val h = Handler(Looper.getMainLooper())
+              private var rec: SpeechRecognizer? = null
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+              private var running = false
+              private var speaking = false
+              private var awaiting = false
+              private var awaitUntil = 0L
+              private var muted = false
+              private lateinit var audio: AudioManager
+
+              private val wake = Regex("jarvis|jarwis|zarvis|जार्विस|जार्वीस|जर्विस|जर्वीस|जारविस|जारवीस|जरवीस|जार्विज|जारविज")
+              private val loopRun = Runnable { tick() }
+
+              private fun prefs() = getSharedPreferences("jarvis", Context.MODE_PRIVATE)
+              private fun lang() = prefs().getString("lang", "mr-IN") ?: "mr-IN"
+              private fun idx() = when (lang()) { "mr-IN" -> 0; "hi-IN" -> 1; else -> 2 }
+              private fun t(mr: String, hi: String, en: String) = when (idx()) { 0 -> mr; 1 -> hi; else -> en }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                  tts = TextToSpeech(this, this)
+              }
+
+              override fun onInit(status: Int) {
+                  if (status == TextToSpeech.SUCCESS) {
+                      ttsReady = true
+                      tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                          override fun onStart(utteranceId: String?) {}
+                          override fun onDone(utteranceId: String?) { h.post { speaking = false; schedule(300) } }
+                          @Deprecated("Deprecated in Java")
+                          override fun onError(utteranceId: String?) { h.post { speaking = false; schedule(300) } }
+                      })
+                  }
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == "STOP") {
+                      prefs().edit().putBoolean("wake", false).apply()
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  try {
+                      startFg()
+                  } catch (e: Exception) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (!running) {
+                      running = true
+                      schedule(0)
+                  }
+                  return START_STICKY
+              }
+
+              private fun startFg() {
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      nm.createNotificationChannel(NotificationChannel("jarvis", "Jarvis", NotificationManager.IMPORTANCE_LOW))
+                  }
+                  val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                  val stop = PendingIntent.getService(
+                      this, 1, Intent(this, JarvisVoiceService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, "jarvis") else Notification.Builder(this)
+                  b.setContentTitle("Jarvis ऐकत आहे")
+                      .setContentText("\"जार्विस\" म्हणा, मग आदेश द्या")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentIntent(open)
+                      .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stop)
+                  val n = b.build()
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(7, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  else startForeground(7, n)
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  h.removeCallbacks(loopRun)
+                  stopRec()
+                  unmute()
+                  tts?.shutdown()
+                  super.onDestroy()
+              }
+
+              // ---------------- ऐकण्याचा लूप ----------------
+              private fun schedule(d: Long) {
+                  h.removeCallbacks(loopRun)
+                  h.postDelayed(loopRun, d)
+              }
+
+              private fun tick() {
+                  if (!running) return
+                  if (paused || speaking) {
+                      stopRec()
+                      unmute()
+                      schedule(700)
+                      return
+                  }
+                  startRec()
+              }
+
+              private fun mute() {
+                  if (!muted) {
+                      try { audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0); muted = true } catch (e: Exception) {}
+                  }
+              }
+
+              private fun unmute() {
+                  if (muted) {
+                      try { audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0) } catch (e: Exception) {}
+                      muted = false
+                  }
+              }
+
+              private fun stopRec() {
+                  rec?.let {
+                      try { it.cancel() } catch (e: Exception) {}
+                      it.destroy()
+                  }
+                  rec = null
+              }
+
+              private fun startRec() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      stopSelf()
+                      return
+                  }
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      schedule(5000)
+                      return
+                  }
+                  stopRec()
+                  val r = SpeechRecognizer.createSpeechRecognizer(this)
+                  rec = r
+                  r.setRecognitionListener(object : RecognitionListener {
+                      override fun onReadyForSpeech(params: Bundle?) {}
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(rmsdB: Float) {}
+                      override fun onBufferReceived(buffer: ByteArray?) {}
+                      override fun onEndOfSpeech() {}
+                      override fun onError(error: Int) {
+                          val d = when (error) {
+                              SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 2500L
+                              SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> 10000L
+                              else -> 400L
+                          }
+                          schedule(d)
+                      }
+                      override fun onResults(results: Bundle?) {
+                          val txt = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                          onHeard(txt)
+                      }
+                      override fun onPartialResults(partialResults: Bundle?) {}
+                      override fun onEvent(eventType: Int, params: Bundle?) {}
+                  })
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang())
+                      putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+                      putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                  }
+                  mute()   // सुरुवातीचा बीप ऐकू येऊ नये म्हणून
+                  r.startListening(i)
+              }
+
+              private fun onHeard(text: String) {
+                  val q = text.lowercase(Locale.ROOT)
+                  var cmd: String? = null
+                  val m = wake.find(q)
+                  if (m != null) cmd = q.substring(m.range.last + 1).trim()
+                  else if (awaiting && System.currentTimeMillis() < awaitUntil) cmd = q.trim()
+                  awaiting = false
+                  if (cmd == null) {
+                      schedule(200)
+                      return
+                  }
+                  if (cmd.isEmpty()) {
+                      awaiting = true
+                      awaitUntil = System.currentTimeMillis() + 9000
+                      say(t("हो, सांगा", "हाँ, बोलिए", "Yes, tell me"))
+                      return
+                  }
+                  handle(cmd)
+              }
+
+              private fun say(text: String) {
+                  val clean = text.replace(Regex("https?://\\S+"), "").replace(Regex("[*#`_>~|]"), " ")
+                      .replace(Regex("\\s+"), " ").trim().take(3500)
+                  val e = tts
+                  if (!ttsReady || e == null || clean.isEmpty()) {
+                      schedule(300)
+                      return
+                  }
+                  stopRec()
+                  unmute()
+                  speaking = true
+                  e.setLanguage(Locale.forLanguageTag(lang()))
+                  e.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "v" + System.nanoTime())
+              }
+
+              // ---------------- आदेश ----------------
+              private fun handle(raw: String) {
+                  val q = raw.lowercase(Locale.ROOT)
+                  fun has(vararg w: String) = w.any { q.contains(it) }
+
+                  if (has("टायमर", "टाइमर", "timer")) {
+                      val m = Regex("(\\d+)\\s*(मिनिट|मिनट|minute|min|सेकंद|सेकेंड|second|sec|तास|घंटा|घंटे|hour)").find(q)
+                      if (m != null) {
+                          val n = m.groupValues[1].toInt()
+                          val u = m.groupValues[2]
+                          val s = when {
+                              u.startsWith("सेक") || u.startsWith("sec") -> n
+                              u.startsWith("तास") || u.startsWith("घं") || u.startsWith("hour") -> n * 3600
+                              else -> n * 60
+                          }
+                          say(if (Util.timer(this, s)) t("टायमर सुरू केला", "टाइमर शुरू कर दिया", "Timer started")
+                              else t("टायमर लावता आला नाही", "टाइमर नहीं लग सका", "Could not set the timer"))
+                          return
+                      }
+                  }
+
+                  if (has("अलार्म", "alarm")) {
+                      var hr = -1
+                      var mi = 0
+                      val r1 = Regex("(\\d{1,2})[:.](\\d{2})").find(q)
+                      if (r1 != null) {
+                          hr = r1.groupValues[1].toInt()
+                          mi = r1.groupValues[2].toInt()
+                      } else {
+                          val r2 = Regex("(\\d{1,2})\\s*(am|pm|वाजता|वाजे|बजे)").find(q)
+                          if (r2 != null) hr = r2.groupValues[1].toInt()
+                      }
+                      if (hr in 0..23 && mi in 0..59) {
+                          if (has("pm", "p.m", "संध्याकाळ", "रात्री", "दुपारी", "शाम", "रात", "दोपहर", "evening", "night", "afternoon") && hr in 1..11) hr += 12
+                          say(if (Util.alarm(this, hr, mi)) t("अलार्म लावला", "अलार्म लगा दिया", "Alarm set")
+                              else t("अलार्म लावता आला नाही", "अलार्म नहीं लग सका", "Could not set the alarm"))
+                      } else {
+                          say(t("किती वाजताचा अलार्म लावू?", "कितने बजे का अलार्म लगाऊं?", "What time should I set the alarm for?"))
+                      }
+                      return
+                  }
+
+                  if (has("कॉल", "call", "फोन लावा", "फोन कर", "dial")) {
+                      val num = Regex("\\+?\\d[\\d\\s-]{5,}\\d").find(q)?.value?.replace(Regex("[\\s-]"), "")
+                      val name = Util.strip(
+                          q, listOf("कॉल", "call", "फोन", "dial", "jarvis", "जार्विस"),
+                          setOf("to", "the", "लावा", "लाव", "कर", "करा", "करो", "लगाओ", "ला", "ना", "ना.", "मला", "mala", "please")
+                      )
+                      val target = num ?: Util.contactNumber(this, name)
+                      if (target != null) {
+                          say(if (Util.call(this, target)) t("कॉल करतो", "कॉल कर रहा हूँ", "Calling")
+                              else t("कॉल लावता आला नाही", "कॉल नहीं लग सका", "Could not place the call"))
+                      } else {
+                          say(t("हा संपर्क सापडला नाही", "यह संपर्क नहीं मिला", "I could not find that contact"))
+                      }
+                      return
+                  }
+
+                  if (has("टॉर्च", "torch", "flashlight", "फ्लॅशलाइट", "फ्लैशलाइट")) {
+                      val on = !has("बंद", "off", "band")
+                      say(if (Util.torch(this, on)) (if (on) t("टॉर्च चालू केला", "टॉर्च चालू किया", "Flashlight on") else t("टॉर्च बंद केला", "टॉर्च बंद किया", "Flashlight off"))
+                          else t("टॉर्च चालवता आला नाही", "टॉर्च नहीं चल सका", "Could not control the flashlight"))
+                      return
+                  }
+
+                  val openWords = has("उघड", "ओपन", "open", "खोल", "launch", "सुरू कर", "सुरु कर", "चालू कर", "start ")
+                  if (openWords) {
+                      val a = Util.openApp(this, q)
+                      if (a.isNotEmpty()) {
+                          say(t("$a उघडतो", "$a खोल रहा हूँ", "Opening $a"))
+                          return
+                      }
+                  }
+
+                  if (has("youtube", "यूट्यूब", "युट्यूब", "यु ट्यूब")) {
+                      val rest = Util.strip(
+                          q, listOf("youtube", "यूट्यूब", "युट्यूब", "वर", "पर"),
+                          setOf("play", "open", "search", "on", "यु", "ट्यूब", "लावा", "लाव", "चालू", "सुरू", "करा", "उघडा", "शोधा", "चला", "चलाओ", "खोलो", "कर")
+                      )
+                      val ok = if (rest.isEmpty()) Util.view(this, "https://www.youtube.com")
+                          else Util.view(this, "https://www.youtube.com/results?search_query=" + java.net.URLEncoder.encode(rest, "UTF-8"))
+                      say(if (ok) t("YouTube उघडतो", "YouTube खोल रहा हूँ", "Opening YouTube") else t("YouTube उघडता आलं नाही", "YouTube नहीं खुल सका", "Could not open YouTube"))
+                      return
+                  }
+
+                  if (has("सर्च", "search", "शोध", "गुगल", "google")) {
+                      val s = Util.strip(
+                          q, listOf("सर्च", "search", "शोध", "गुगल", "google"),
+                          setOf("for", "on", "the", "a", "about", "करा", "कर", "वर", "पर", "मला", "करो", "mala", "karo")
+                      )
+                      if (s.isNotEmpty()) {
+                          Util.view(this, "https://www.google.com/search?q=" + java.net.URLEncoder.encode(s, "UTF-8"))
+                          say(t("गुगलवर शोधतो", "गूगल पर खोज रहा हूँ", "Searching Google"))
+                          return
+                      }
+                  }
+
+                  if (has("नेव्हिगेट", "नेविगेट", "navigate", "directions", "नकाशा", "रस्ता", "maps")) {
+                      val d = Util.strip(
+                          q, listOf("नेव्हिगेट", "नेविगेट", "navigate", "directions", "नकाशा", "रस्ता", "maps"),
+                          setOf("to", "go", "show", "me", "the", "for", "get", "ला", "चा", "चे", "ची", "कडे", "मला", "दाखवा", "जायचं", "जायचे", "साठी", "का", "को", "दिखाओ", "जाना", "है")
+                      )
+                      if (d.isNotEmpty()) {
+                          Util.view(this, "https://www.google.com/maps/search/?api=1&query=" + java.net.URLEncoder.encode(d, "UTF-8"))
+                          say(t("नकाशावर $d शोधतो", "मैप्स में $d खोज रहा हूँ", "Searching $d on maps"))
+                          return
+                      }
+                  }
+
+                  if (has("किती वाजले", "वेळ काय", "what time", "कितने बजे", "समय क्या", "टाइम क्या")) {
+                      val f = SimpleDateFormat("hh:mm a", Locale.ENGLISH).format(Date())
+                      say(t("आत्ता वेळ $f आहे", "अभी समय $f है", "It is $f"))
+                      return
+                  }
+
+                  // बाकी सर्व प्रश्न AI ला विचारतो
+                  Thread {
+                      val a = askAi(raw)
+                      h.post { say(a) }
+                  }.start()
+              }
+
+              // ---------------- AI (Gemini / Anthropic / OpenAI) ----------------
+              private fun askAi(text: String): String {
+                  val key = prefs().getString("key", "") ?: ""
+                  if (key.isBlank()) return t("API key सेट केलेली नाही", "API key सेट नहीं है", "API key is not set")
+                  val sys = "You are JARVIS, a fast, friendly personal voice assistant. Reply in the same language the user speaks " +
+                      "(Marathi, Hindi or English). Answers are spoken aloud: keep them to 1-3 short sentences, no markdown, no lists, no links. " +
+                      "Use web search for anything current. Current date and time: " + Date().toString()
+                  return try {
+                      when {
+                          key.startsWith("sk-ant-") -> {
+                              val hd = mapOf("x-api-key" to key, "anthropic-version" to "2023-06-01")
+                              var last: ApiEx? = null
+                              for (search in listOf(true, false)) {
+                                  try {
+                                      val b = JSONObject().put("model", "claude-haiku-4-5").put("max_tokens", 600).put("system", sys)
+                                          .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", text)))
+                                      if (search) b.put("tools", JSONArray().put(JSONObject().put("type", "web_search_20250305").put("name", "web_search").put("max_uses", 2)))
+                                      val j = post("https://api.anthropic.com/v1/messages", hd, b)
+                                      val c = j.getJSONArray("content")
+                                      val sb = StringBuilder()
+                                      for (k in 0 until c.length()) {
+                                          val o = c.getJSONObject(k)
+                                          if (o.optString("type") == "text") sb.append(o.optString("text"))
+                                      }
+                                      return sb.toString().trim()
+                                  } catch (e: ApiEx) { last = e }
+                              }
+                              throw last!!
+                          }
+                          key.startsWith("sk-") -> {
+                              val hd = mapOf("Authorization" to "Bearer $key")
+                              val msgs = JSONArray().put(JSONObject().put("role", "system").put("content", sys))
+                                  .put(JSONObject().put("role", "user").put("content", text))
+                              var last: ApiEx? = null
+                              for (model in listOf("gpt-4o-mini-search-preview", "gpt-4o-mini")) {
+                                  try {
+                                      val j = post("https://api.openai.com/v1/chat/completions", hd, JSONObject().put("model", model).put("messages", msgs))
+                                      return j.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim()
+                                  } catch (e: ApiEx) { last = e }
+                              }
+                              throw last!!
+                          }
+                          else -> {
+                              val hd = mapOf("x-goog-api-key" to key)
+                              val models = listOf(prefs().getString("model", "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite",
+                                  "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash").distinct()
+                              var last: ApiEx? = null
+                              for (model in models) {
+                                  for (search in listOf(true, false)) {
+                                      try {
+                                          val b = JSONObject()
+                                              .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
+                                              .put("contents", JSONArray().put(JSONObject().put("role", "user")
+                                                  .put("parts", JSONArray().put(JSONObject().put("text", text)))))
+                                          if (search) b.put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
+                                          val j = post("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent", hd, b)
+                                          val parts = j.getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts")
+                                          val sb = StringBuilder()
+                                          for (k in 0 until parts.length()) sb.append(parts.getJSONObject(k).optString("text"))
+                                          return sb.toString().trim()
+                                      } catch (e: ApiEx) { last = e }
+                                  }
+                              }
+                              throw last!!
+                          }
+                      }
+                  } catch (e: ApiEx) {
+                      if (e.code == 429) t("मर्यादा संपली आहे, थोड्या वेळाने प्रयत्न करा", "सीमा खत्म हो गई, थोड़ी देर बाद कोशिश करें", "Quota exceeded, try again later")
+                      else t("AI कडून उत्तर मिळाले नाही", "AI से जवाब नहीं मिला", "No answer from the AI")
+                  } catch (e: Exception) {
+                      t("इंटरनेट किंवा AI मध्ये अडचण आहे", "इंटरनेट या AI में दिक्कत है", "Network or AI problem")
+                  }
+              }
+
+              private fun post(url: String, headers: Map<String, String>, body: JSONObject): JSONObject {
+                  val c = URL(url).openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"
+                  c.connectTimeout = 20000
+                  c.readTimeout = 60000
+                  c.doOutput = true
+                  c.setRequestProperty("content-type", "application/json")
+                  for ((k, v) in headers) c.setRequestProperty(k, v)
+                  c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                  val code = c.responseCode
+                  val txt = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+                  if (code !in 200..299) throw ApiEx(code, txt.take(200))
+                  return JSONObject(txt)
               }
           }
           EOF_JARVIS
@@ -509,8 +1445,8 @@ jobs:
           #modal input,#modal select{width:100%;padding:9px 12px;background:#021a3c;color:#fff;border:1px solid #19b6ff;border-radius:6px;font:600 17px 'Rajdhani'}
           #modal button{margin-top:18px;margin-right:8px;padding:9px 22px;background:#0a5fd0;color:#fff;border:1px solid #6fd0ff;border-radius:6px;font:700 18px 'Rajdhani';cursor:pointer}
           #modal a{color:#59e0ff}
-          #chips{position:absolute;left:520px;top:822px;width:640px;display:flex;gap:8px;justify-content:center;z-index:4}
-          #chips button{height:34px;padding:0 14px;background:rgba(0,40,100,.75);color:#dff3ff;border:1px solid #19b6ff;border-radius:17px;font:700 17px 'Rajdhani';cursor:pointer;box-shadow:0 0 8px #0a7bff88}
+          #chips{position:absolute;left:390px;top:822px;width:900px;display:flex;gap:8px;justify-content:center;z-index:4}
+          #chips button{height:34px;padding:0 10px;background:rgba(0,40,100,.75);color:#dff3ff;border:1px solid #19b6ff;border-radius:17px;font:700 16px 'Rajdhani';cursor:pointer;box-shadow:0 0 8px #0a7bff88}
           #chips button.on{background:#0a7b3c;border-color:#2dff6b;box-shadow:0 0 10px #2dff6b}
           </style>
           </head>
@@ -576,7 +1512,7 @@ jobs:
             <div class="pl" style="top:790px;width:280px;height:56px"></div>
             <div class="pl" style="top:806px;width:150px;height:30px;background:#19b6ff55"></div>
             <canvas id="globe" width="240" height="240"></canvas>
-            <div id="chips"><button id="chClap"></button><button id="chAuto"></button><button id="chLang"></button><button id="chClear">🗑 Clear</button><button id="chStop">⏹ Stop</button></div>
+            <div id="chips"><button id="chClap"></button><button id="chAuto"></button><button id="chLang"></button><button id="chClear">🗑 Clear</button><button id="chStop">⏹ Stop</button><button id="chAlert"></button><button id="chWake"></button></div>
             <div id="reply" title="बंद करण्यासाठी क्लिक करा"></div>
             <input id="cmd" placeholder="Type a command and press Enter… (किंवा माइकवर बोला)" autocomplete="off">
           </div>
@@ -751,7 +1687,7 @@ jobs:
            $('#chLang').textContent='🌐 '+LN[li()];}
           $('#chClap').onclick=()=>{clapMode=!clapMode;if(clapMode){notify('दोनदा टाळी वाजवा 👏👏 (टॅब उघडा ठेवा)');startClap()}else{stopClap();wl&&wl.release&&wl.release()}chips()};
           $('#chAuto').onclick=()=>{autoMode=!autoMode;chips()};
-          $('#chLang').onclick=()=>{LS.jv_lang=LANGS[(li()+1)%3];chips();notify('भाषा: '+LN[li()])};
+          $('#chLang').onclick=()=>{LS.jv_lang=LANGS[(li()+1)%3];if(NA)Android.setConfig(cfg().key,cfg().model,lang());chips();notify('भाषा: '+LN[li()])};
           $('#chClear').onclick=()=>{hist=[];saveHist();$('#reply').style.display='none';notify('चॅट साफ केलं')};
           $('#chStop').onclick=stopAll;
           function stopAll(){stopTTS();try{NA?Android.stopListen():rec&&rec.abort()}catch(e){}stopClap();setListen(false);if(clapMode)setTimeout(startClap,500)}
@@ -770,116 +1706,4 @@ jobs:
           JSON.parse(LS.jv_al||'[]').filter(x=>x>Date.now()).forEach(x=>armAlarm(x,false));
           async function torch(on){
            if(NA){return Android.torch(on)?(on?T('टॉर्च चालू केला','टॉर्च चालू किया','Flashlight on'):T('टॉर्च बंद केला','टॉर्च बंद किया','Flashlight off')):T('टॉर्च चालवता आला नाही','टॉर्च नहीं चल सका','Could not control the flashlight')}
-           try{if(!on){torchTrack&&torchTrack.stop();torchTrack=null;return T('टॉर्च बंद केला','टॉर्च बंद किया','Flashlight off')}
-            const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}}),tr=s.getVideoTracks()[0];
-            if(!(tr.getCapabilities&&tr.getCapabilities().torch)){tr.stop();return T('या डिव्हाइसवर टॉर्च सपोर्ट नाही (फोन + Chrome वापरा)','इस डिवाइस पर टॉर्च सपोर्ट नहीं (फोन + Chrome)','Flashlight not supported here (use phone + Chrome)')}
-            await tr.applyConstraints({advanced:[{torch:true}]});torchTrack=tr;return T('टॉर्च चालू केला','टॉर्च चालू किया','Flashlight on')}
-           catch(e){return T('टॉर्च चालवता आला नाही','टॉर्च नहीं चल सका','Could not control the flashlight')}}
-          function openUrl(u,msg){if(NA)return Android.openUrl(u)?msg:msg+'\n'+u;const w=window.open(u,'_blank');return w?msg:msg+'\n'+u}
-          async function local(text){
-           const q=text.toLowerCase(),H=(...w)=>has(q,...w);
-           if(H('टायमर','टाइमर','timer')){
-            const m=q.match(/(\d+)\s*(मिनिट|मिनट|minute|min|सेकंद|सेकेंड|second|sec|तास|घंटा|घंटे|hour)/);
-            if(m){const n=+m[1],u=m[2],s=/^(सेक|sec)/.test(u)?n:/^(तास|घं|hour)/.test(u)?n*3600:n*60;
-             if(NA)return Android.timer(s)?T('टायमर सुरू केला','टाइमर शुरू कर दिया','Timer started'):T('टायमर लावता आला नाही','टाइमर नहीं लग सका','Could not set the timer');
-             setTimeout(()=>ring(T('टायमर संपला','टाइमर पूरा हुआ','Timer finished')),s*1000);
-             return T('टायमर सुरू केला','टाइमर शुरू कर दिया','Timer started')}}
-           if(H('अलार्म','alarm')){
-            let h=-1,mi=0,r=q.match(/(\d{1,2})[:.](\d{2})/);
-            if(r){h=+r[1];mi=+r[2]}else{r=q.match(/(\d{1,2})\s*(am|pm|वाजता|वाजे|बजे)/);if(r)h=+r[1]}
-            if(h>=0&&h<=23&&mi<60){
-             if(H('pm','p.m','संध्याकाळ','रात्री','दुपारी','शाम','रात','दोपहर','evening','night','afternoon')&&h>=1&&h<=11)h+=12;
-             if(NA)return Android.alarm(h,mi)?T('अलार्म लावला','अलार्म लगा दिया','Alarm set'):T('अलार्म लावता आला नाही','अलार्म नहीं लग सका','Could not set the alarm');
-             const d=new Date();d.setHours(h,mi,0,0);if(d<=Date.now())d.setDate(d.getDate()+1);armAlarm(d.getTime(),true);
-             return T('अलार्म लावला (हे पेज उघडं ठेवा)','अलार्म लगा दिया (यह पेज खुला रखें)','Alarm set (keep this page open)')}
-            return T('किती वाजताचा अलार्म लावू?','कितने बजे का अलार्म लगाऊं?','What time should I set the alarm for?')}
-           if(H('कॉल','call','फोन लावा','फोन कर','dial')){
-            const n=text.match(/\+?\d[\d\s-]{5,}\d/);
-            if(n){const num=n[0].replace(/[\s-]/g,'');if(NA)Android.dial(num);else location.href='tel:'+num;return T('डायलर उघडला, कॉल बटण दाबा','डायलर खुल गया, कॉल बटन दबाएं','Dialer opened, press call')}}
-           if(H('टॉर्च','torch','flashlight','फ्लॅशलाइट','फ्लैशलाइट'))return torch(!H('बंद','off','band'));
-           if(H('youtube','यूट्यूब','युट्यूब','यु ट्यूब')){
-            const rest=strip(q,['youtube','यूट्यूब','युट्यूब','वर','पर'],['play','open','search','on','यु','ट्यूब','लावा','लाव','चालू','सुरू','करा','उघडा','शोधा','चला','चलाओ','खोलो','कर']);
-            return openUrl(rest?'https://www.youtube.com/results?search_query='+encodeURIComponent(rest):'https://www.youtube.com',T('YouTube उघडतो','YouTube खोल रहा हूँ','Opening YouTube'))}
-           if(H('नेव्हिगेट','नेविगेट','navigate','directions','नकाशा','रस्ता','maps')){
-            const d=strip(q,['नेव्हिगेट','नेविगेट','navigate','directions','नकाशा','रस्ता','maps'],['to','go','show','me','the','for','get','ला','चा','चे','ची','कडे','मला','दाखवा','जायचं','जायचे','साठी','का','को','दिखाओ','जाना','है']);
-            if(d)return openUrl('https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(d),T('नकाशावर '+d+' शोधतो','मैप्स में '+d+' खोज रहा हूँ','Searching '+d+' on maps'))}
-           if(H('किती वाजले','वेळ काय','what time',"what's the time",'कितने बजे','समय क्या','टाइम क्या','time kya')){
-            const f=new Date().toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit'});return T('आत्ता वेळ '+f+' आहे','अभी समय '+f+' है','It is '+f)}
-           if(H('तारीख',"today's date",'what date','what day','कोणता दिवस')){
-            const f=new Date().toLocaleDateString(lang(),{weekday:'long',day:'numeric',month:'long',year:'numeric'});return T('आज '+f+' आहे','आज '+f+' है','Today is '+f)}
-           return null}
-
-          /* ---- AI (Gemini / Anthropic sk-ant- / OpenAI sk-) + web search ---- */
-          const SYS=()=>"You are JARVIS, a fast, friendly personal voice assistant. Reply in the same language the user speaks (Marathi, Hindi or English). Answers are spoken aloud: keep them to 1-3 short sentences, no markdown, no lists, no links. Use web search for anything current: news, weather, sports scores, prices, today's events. Address the user as 'sir' when natural. Current date and time: "+new Date().toString();
-          let gemModel;
-          async function call(key,msgs,online){
-           let url,h={'content-type':'application/json'},b,get;
-           if(key.startsWith('sk-ant-')){url='https://api.anthropic.com/v1/messages';h['x-api-key']=key;h['anthropic-version']='2023-06-01';h['anthropic-dangerous-direct-browser-access']='true';
-            b={model:'claude-haiku-4-5',max_tokens:800,system:SYS(),messages:msgs};if(online)b.tools=[{type:'web_search_20250305',name:'web_search',max_uses:3}];
-            get=j=>j.content.filter(x=>x.type==='text').map(x=>x.text).join('')}
-           else if(key.startsWith('sk-')){url='https://api.openai.com/v1/chat/completions';h.Authorization='Bearer '+key;
-            b={model:online?'gpt-4o-mini-search-preview':'gpt-4o-mini',messages:[{role:'system',content:SYS()},...msgs]};get=j=>j.choices[0].message.content}
-           else{url=`https://generativelanguage.googleapis.com/v1beta/models/${gemModel||cfg().model}:generateContent`;h['x-goog-api-key']=key;
-            b={system_instruction:{parts:[{text:SYS()}]},contents:msgs.map(m=>({role:m.role==='user'?'user':'model',parts:[{text:m.content}]}))};if(online)b.tools=[{google_search:{}}];
-            get=j=>(j.candidates?.[0]?.content?.parts||[]).map(p=>p.text||'').join('')}
-           const r=await fetch(url,{method:'POST',headers:h,body:JSON.stringify(b)}),j=await r.json().catch(()=>({}));
-           if(!r.ok){const e=new Error(j.error?.message||'HTTP '+r.status);e.code=r.status;throw e}
-           return get(j).trim()||'(रिकामं उत्तर आलं)'}
-          async function callApi(key,m){
-           const gem=!key.startsWith('sk-'),models=gem?[...new Set([cfg().model,'gemini-3.5-flash-lite','gemini-3.1-flash-lite','gemini-3.8-flash'])]:[null];let last;
-           for(const md of models){gemModel=md;
-            try{try{return await call(key,m,true)}catch(e){if([400,403,404,429].includes(e.code))return await call(key,m,false);throw e}}
-            catch(e){last=e;if(!(gem&&(e.code===404||e.code===429||/no longer available|not found|not supported/i.test(e.message))))throw e}}
-           throw last}
-          async function ask(q){
-           if(!power||!q.trim())return;chats++;$('#barTxt').textContent='"'+q+'"';
-           const l=await local(q);if(l){show(l);speak(l);return}
-           const key=cfg().key;
-           if(!key){show('Sir, API key सेट केलेली नाही. Settings उघडून key टाका.');$('#modal').style.display='grid';if(clapMode)setTimeout(startClap,500);return}
-           show('…');hist.push({role:'user',content:q});
-           const m=hist.slice(-12);while(m.length&&m[0].role!=='user')m.shift();
-           try{const a=await callApi(key,m);hist.push({role:'assistant',content:a});saveHist();show(a);speak(a)}
-           catch(e){hist.pop();show(e.code===429?'Sir, Gemini ची मोफत मर्यादा (quota) संपली आहे. थोड्या वेळाने पुन्हा प्रयत्न करा, किंवा Settings मध्ये दुसरी API key टाका.':'Error: '+e.message);notify('AI error: '+e.message.slice(0,50));if(clapMode)setTimeout(startClap,500)}}
-          $('#cmd').addEventListener('keydown',e=>{if(e.key==='Enter'){const v=e.target.value;e.target.value='';ask(v)}});
-          $('#reply').onclick=e=>{if(e.target.tagName==='A')return;$('#reply').style.display='none';stopTTS()};
-          chips();
-
-          /* ---- quick access ---- */
-          $('#qHome').onclick=()=>{hist=[];saveHist();$('#reply').style.display='none';$('#barTxt').textContent='"I\'m JARVIS. How can I help you today?"';stopTTS()};
-          $('#qRep').onclick=()=>show(`JARVIS Report\nCPU: ${Math.round(cpu)}%  RAM: ${Math.round(ram)}%\nNetwork: ${navigator.onLine?'Connected':'Offline'}\nCommands this session: ${chats}\nModel: ${cfg().model}\nAPI key: ${cfg().key?'set':'missing'}`);
-          $('#qExit').onclick=()=>{if(NA){Android.quit();return}power=!power;const o=$('#online');o.textContent=power?'ONLINE':'OFFLINE';o.className=power?'':'off';
-           if(!power){stopClap();rec&&rec.stop();stopTTS();$('#barTxt').textContent='"JARVIS shutting down…"'}else $('#barTxt').textContent='"I\'m JARVIS. How can I help you today?"'};
-          $('#qSet').onclick=()=>{const c=cfg();$('#kKey').value=c.key;$('#kModel').value=c.model;$('#kLang').value=c.lang;$('#modal').style.display='grid'};
-          $('#kClose').onclick=()=>$('#modal').style.display='none';
-          $('#kSave').onclick=()=>{LS.jv_key=$('#kKey').value.trim();LS.jv_model=$('#kModel').value.trim()||'gemini-3.5-flash-lite';LS.jv_lang=$('#kLang').value;
-           $('#modal').style.display='none';aiStatus();notify('Settings saved');};
-          if(!cfg().key){notify('Settings मध्ये Gemini API key टाका');}
-          /* ---- Android bridge callbacks (APK मधून येणारे) ---- */
-          window.nativeListenStart=()=>setListen(true);
-          window.nativeListenEnd=()=>setListen(false);
-          window.nativeResult=t=>{setListen(false);ask(t)};
-          window.nativeError=c=>{setListen(false);notify(c=='7'||c=='6'?'काही ऐकू आलं नाही, पुन्हा बोला':'ऐकू आलं नाही ('+c+')');if(clapMode)setTimeout(startClap,500)};
-          window.nativeSpeakDone=()=>afterSpeech();
-          window.nativeClap=()=>{clapRun=false;onClap()};
-          window.nativeClapDenied=()=>{clapRun=false;clapMode=false;chips();notify('टाळीसाठी माइक परवानगी द्या')};
-          window.nativeResume=()=>{if(clapMode){clapRun=false;setTimeout(startClap,500)}};
-          </script>
-          </body>
-          </html>
-          EOF_JARVIS
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: android-actions/setup-android@v3
-        with:
-          packages: platform-tools platforms;android-34 build-tools;34.0.0
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon
-      - uses: actions/upload-artifact@v4
-        with:
-          name: jarvis-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+           try{if(!on){torchTrack&&torchTrack.stop();torchTrac
