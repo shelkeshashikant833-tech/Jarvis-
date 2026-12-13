@@ -167,6 +167,12 @@ jobs:
                   s.setAllowFileAccessFromFileURLs(true)
                   s.setAllowUniversalAccessFromFileURLs(true)
                   s.setMediaPlaybackRequiresUserGesture(false)
+                  s.setSupportZoom(false)
+                  s.setTextZoom(100)
+                  s.setLoadWithOverviewMode(false)
+                  web.isVerticalScrollBarEnabled = false
+                  web.isHorizontalScrollBarEnabled = false
+                  web.overScrollMode = View.OVER_SCROLL_NEVER
                   web.webChromeClient = WebChromeClient()
                   web.webViewClient = WebViewClient()
                   web.addJavascriptInterface(Bridge(), "Android")
@@ -430,13 +436,13 @@ jobs:
           <html lang="mr">
           <head>
           <meta charset="utf-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
           <title>JARVIS v1.0</title>
           <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Rajdhani:wght@500;600;700&display=swap" rel="stylesheet">
           <style>
           *{box-sizing:border-box;margin:0}
           html,body{height:100%;background:#00030a;overflow:hidden;font-family:'Rajdhani','Segoe UI',sans-serif;color:#dff3ff}
-          #stage{position:absolute;left:50%;top:50%;width:1672px;height:941px;transform-origin:0 0;
+          #stage{position:fixed;left:0;top:0;width:1672px;height:941px;transform-origin:0 0;
            background:radial-gradient(ellipse at 50% 45%,#04265a 0%,#021436 40%,#00040f 80%)}
           #stage:before{content:"";position:absolute;inset:0;opacity:.35;
            background:linear-gradient(#0a5bd622 1px,transparent 1px) 0 0/60px 60px,linear-gradient(90deg,#0a5bd622 1px,transparent 1px) 0 0/60px 60px}
@@ -509,6 +515,7 @@ jobs:
           </style>
           </head>
           <body>
+          <div id="probe" style="position:fixed;left:0;top:0;width:100%;height:100%;pointer-events:none;visibility:hidden"></div>
           <div id="stage">
             <div class="p" id="hdr"><b>JARVIS <small>v1.0</small></b><i>Artificial Intelligence Assistant</i></div>
 
@@ -592,11 +599,15 @@ jobs:
           const stopTTS=()=>{try{NA?Android.stopSpeak():speechSynthesis.cancel()}catch(e){}};
 
           /* ---- scale stage to window ---- */
-          function fit(){const s=Math.min(innerWidth/1672,innerHeight/941),st=$('#stage');
-           st.style.transform=`scale(${s}) translate(-50%,-50%)`;st.style.left='50%';st.style.top='50%';
-           st.style.transformOrigin='0 0';st.style.translate='0 0';
-           st.style.marginLeft=(-1672*s/2)+'px';st.style.marginTop=(-941*s/2)+'px';st.style.transform=`scale(${s})`;}
-          addEventListener('resize',fit);fit();
+          function fit(){
+           const v=window.visualViewport,p=$('#probe');
+           const ws=[innerWidth,document.documentElement.clientWidth,p.offsetWidth,v&&v.width].filter(x=>x>50);
+           const hs=[innerHeight,document.documentElement.clientHeight,p.offsetHeight,v&&v.height].filter(x=>x>50);
+           const W=Math.min(...ws),H=Math.min(...hs),s=Math.min(W/1672,H/941);
+           $('#stage').style.transform=`translate(${(W-1672*s)/2}px,${(H-941*s)/2}px) scale(${s})`;}
+          ['resize','orientationchange','load'].forEach(e=>addEventListener(e,fit));
+          window.visualViewport&&visualViewport.addEventListener('resize',fit);
+          fit();[100,400,1000,2500].forEach(t=>setTimeout(fit,t));
 
           /* ---- clock ---- */
           function tick(){const n=new Date();
