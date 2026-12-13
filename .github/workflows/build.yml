@@ -55,8 +55,8 @@ jobs:
                   applicationId = "com.jarvis.assistant"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "2.0"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -88,11 +88,13 @@ jobs:
               <application
                   android:allowBackup="false"
                   android:label="Jarvis AI"
-                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  android:theme="@android:style/Theme.Material.NoActionBar">
                   <activity
                       android:name=".MainActivity"
                       android:exported="true"
-                      android:windowSoftInputMode="adjustResize">
+                      android:screenOrientation="sensorLandscape"
+                      android:configChanges="orientation|screenSize|keyboardHidden|keyboard|screenLayout|smallestScreenSize|uiMode"
+                      android:windowSoftInputMode="adjustPan">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -107,10 +109,11 @@ jobs:
 
           import android.Manifest
           import android.app.Activity
-          import android.app.AlertDialog
+          import android.app.ActivityManager
           import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
+          import android.graphics.Color
           import android.hardware.camera2.CameraCharacteristics
           import android.hardware.camera2.CameraManager
           import android.media.AudioFormat
@@ -119,682 +122,221 @@ jobs:
           import android.media.MediaRecorder
           import android.media.ToneGenerator
           import android.net.Uri
+          import android.os.BatteryManager
           import android.os.Bundle
           import android.os.Handler
           import android.os.Looper
-          import android.os.SystemClock
           import android.provider.AlarmClock
           import android.speech.RecognitionListener
           import android.speech.RecognizerIntent
           import android.speech.SpeechRecognizer
           import android.speech.tts.TextToSpeech
           import android.speech.tts.UtteranceProgressListener
-          import android.text.InputType
-          import android.view.ViewGroup
+          import android.view.View
           import android.view.WindowManager
-          import android.widget.Button
-          import android.widget.EditText
-          import android.widget.LinearLayout
-          import android.widget.ScrollView
-          import android.widget.TextView
-          import android.widget.Toast
-          import org.json.JSONArray
+          import android.webkit.JavascriptInterface
+          import android.webkit.WebChromeClient
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
           import org.json.JSONObject
-          import java.net.HttpURLConnection
-          import java.net.URL
-          import java.text.SimpleDateFormat
-          import java.util.Date
           import java.util.Locale
-          import java.util.TimeZone
           import kotlin.math.abs
-
-          private class ApiException(val code: Int, message: String) : Exception(message)
 
           class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
-              // ---------------- तुम्ही बदलू शकता असे सेटिंग्ज ----------------
-              private val anthropicModel = "claude-haiku-4-5"
-              private val openaiModel = "gpt-4o-mini"
-              private val openaiSearchModel = "gpt-4o-mini-search-preview"
-              private val clapThreshold = 10000      // टाळी ओळखण्याची पातळी (कमी = जास्त संवेदनशील)
-              private val langTags = listOf("mr-IN", "hi-IN", "en-IN")
-              private val langNames = listOf("मराठी", "हिंदी", "English")
-              // -----------------------------------------------------------------
-
+              private val clapThreshold = 10000   // टाळी संवेदनशीलता (कमी = जास्त संवेदनशील)
               private val main = Handler(Looper.getMainLooper())
-              private var langIndex = 0
-              private var history = JSONArray()
+              private lateinit var web: WebView
               private var tts: TextToSpeech? = null
               private var ttsReady = false
               private var recognizer: SpeechRecognizer? = null
-
-              private var clapMode = false
-              private var autoMode = false
+              private var pendingMic: (() -> Unit)? = null
+              private var pendingDeny = ""
               @Volatile private var clapRunning = false
+              @Volatile private var clapGen = 0
 
-              private lateinit var chat: TextView
-              private lateinit var scroll: ScrollView
-              private lateinit var input: EditText
-              private lateinit var langBtn: Button
-              private lateinit var clapBtn: Button
-              private lateinit var autoBtn: Button
-
-              private fun prefs() = getSharedPreferences("jarvis", Context.MODE_PRIVATE)
-
-              private fun t(mr: String, hi: String, en: String) =
-                  when (langIndex) { 0 -> mr; 1 -> hi; else -> en }
-
-              // ======================= UI =======================
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-
-                  val match = ViewGroup.LayoutParams.MATCH_PARENT
-                  val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
-
-                  val root = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setPadding(24, 64, 24, 24)
-                  }
-
-                  val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  val keyBtn = Button(this).apply {
-                      text = "API Key"
-                      setOnClickListener { askKey() }
-                  }
-                  langBtn = Button(this).apply {
-                      text = langNames[langIndex]
-                      setOnClickListener { nextLanguage() }
-                  }
-                  val clearBtn = Button(this).apply {
-                      text = "🗑"
-                      setOnClickListener { clearChat() }
-                  }
-                  row1.addView(keyBtn, LinearLayout.LayoutParams(0, wrap, 1f))
-                  row1.addView(langBtn, LinearLayout.LayoutParams(0, wrap, 1f))
-                  row1.addView(clearBtn, LinearLayout.LayoutParams(0, wrap, 1f))
-                  root.addView(row1, LinearLayout.LayoutParams(match, wrap))
-
-                  val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  clapBtn = Button(this).apply { setOnClickListener { toggleClap() } }
-                  autoBtn = Button(this).apply {
-                      setOnClickListener {
-                          autoMode = !autoMode
-                          updateButtons()
-                      }
-                  }
-                  val stopBtn = Button(this).apply {
-                      text = "⏹"
-                      setOnClickListener { stopAll() }
-                  }
-                  row2.addView(clapBtn, LinearLayout.LayoutParams(0, wrap, 1f))
-                  row2.addView(autoBtn, LinearLayout.LayoutParams(0, wrap, 1f))
-                  row2.addView(stopBtn, LinearLayout.LayoutParams(0, wrap, 1f))
-                  root.addView(row2, LinearLayout.LayoutParams(match, wrap))
-
-                  chat = TextView(this).apply {
-                      textSize = 16f
-                      setTextIsSelectable(true)
-                      text = "Jarvis तयार आहे. 🎤 दाबून बोला, 👏 चालू करून दोनदा टाळी वाजवा, किंवा खाली लिहा.\n"
-                  }
-                  scroll = ScrollView(this).apply { addView(chat) }
-                  root.addView(scroll, LinearLayout.LayoutParams(match, 0, 1f))
-
-                  val bottom = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  input = EditText(this).apply { hint = "इथे लिहा…" }
-                  val micBtn = Button(this).apply {
-                      text = "🎤"
-                      setOnClickListener { listen() }
-                  }
-                  val sendBtn = Button(this).apply {
-                      text = "➤"
-                      setOnClickListener {
-                          val txt = input.text.toString().trim()
-                          if (txt.isNotEmpty()) {
-                              input.setText("")
-                              send(txt)
-                          }
-                      }
-                  }
-                  bottom.addView(input, LinearLayout.LayoutParams(0, wrap, 1f))
-                  bottom.addView(micBtn, LinearLayout.LayoutParams(wrap, wrap))
-                  bottom.addView(sendBtn, LinearLayout.LayoutParams(wrap, wrap))
-                  root.addView(bottom, LinearLayout.LayoutParams(match, wrap))
-
-                  setContentView(root)
-                  updateButtons()
-                  loadHistory()
+                  web = WebView(this)
+                  web.setBackgroundColor(Color.BLACK)
+                  setContentView(web)
+                  val s = web.settings
+                  s.javaScriptEnabled = true
+                  s.domStorageEnabled = true
+                  s.setAllowFileAccess(true)
+                  s.setAllowFileAccessFromFileURLs(true)
+                  s.setAllowUniversalAccessFromFileURLs(true)
+                  s.setMediaPlaybackRequiresUserGesture(false)
+                  web.webChromeClient = WebChromeClient()
+                  web.webViewClient = WebViewClient()
+                  web.addJavascriptInterface(Bridge(), "Android")
                   tts = TextToSpeech(this, this)
-
-                  if (prefs().getString("key", "").isNullOrBlank()) askKey()
+                  immersive()
+                  web.loadUrl("file:///android_asset/index.html")
               }
 
-              private fun updateButtons() {
-                  clapBtn.text = if (clapMode) "👏 टाळी: ON" else "👏 टाळी: OFF"
-                  autoBtn.text = if (autoMode) "🔁 सतत: ON" else "🔁 सतत: OFF"
+              private fun immersive() {
+                  window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_FULLSCREEN
+                          or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                          or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                          or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                          or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                          or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION)
               }
 
-              private fun append(line: String) {
-                  chat.append("\n$line\n")
-                  scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+              override fun onWindowFocusChanged(hasFocus: Boolean) {
+                  super.onWindowFocusChanged(hasFocus)
+                  if (hasFocus) immersive()
               }
 
-              private fun clearChat() {
-                  history = JSONArray()
-                  saveHistory()
-                  chat.text = "चॅट साफ केलं.\n"
+              private fun js(code: String) {
+                  runOnUiThread { web.evaluateJavascript(code, null) }
               }
 
-              private fun askKey() {
-                  val box = EditText(this).apply {
-                      hint = "sk-ant-... (Anthropic) किंवा sk-... (OpenAI)"
-                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+              // ---------------- माइक परवानगी ----------------
+              private fun withMic(deny: String, then: () -> Unit) {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                      then()
+                  } else {
+                      pendingMic = then
+                      pendingDeny = deny
+                      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
                   }
-                  AlertDialog.Builder(this)
-                      .setTitle("तुमची API Key टाका")
-                      .setMessage("ही key फक्त या फोनमध्ये साठवली जाते.")
-                      .setView(box)
-                      .setPositiveButton("Save") { _, _ ->
-                          prefs().edit().putString("key", box.text.toString().trim()).apply()
-                          Toast.makeText(this, "Key saved", Toast.LENGTH_SHORT).show()
-                      }
-                      .setNegativeButton("Cancel", null)
-                      .show()
               }
 
-              // ======================= भाषा / TTS =======================
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  val ok = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+                  if (ok) pendingMic?.invoke() else js(pendingDeny)
+                  pendingMic = null
+              }
+
+              // ---------------- TTS ----------------
               override fun onInit(status: Int) {
                   if (status == TextToSpeech.SUCCESS) {
                       ttsReady = true
-                      applyTtsLanguage()
                       tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                           override fun onStart(utteranceId: String?) {}
                           override fun onDone(utteranceId: String?) {
-                              runOnUiThread { afterSpeech() }
+                              js("window.nativeSpeakDone&&nativeSpeakDone()")
                           }
                           @Deprecated("Deprecated in Java")
                           override fun onError(utteranceId: String?) {
-                              runOnUiThread { afterSpeech() }
+                              js("window.nativeSpeakDone&&nativeSpeakDone()")
                           }
+                          override fun onStop(utteranceId: String?, interrupted: Boolean) {}
                       })
                   }
               }
 
-              private fun applyTtsLanguage() {
-                  tts?.setLanguage(Locale.forLanguageTag(langTags[langIndex]))
-              }
-
-              private fun nextLanguage() {
-                  langIndex = (langIndex + 1) % langTags.size
-                  langBtn.text = langNames[langIndex]
-                  applyTtsLanguage()
-              }
-
-              private fun cleanForSpeech(s: String): String =
-                  s.replace(Regex("\\[([^\\]]*)\\]\\([^)]*\\)"), "$1")
-                      .replace(Regex("https?://\\S+"), "")
-                      .replace(Regex("[*#`_>~|]"), " ")
-                      .replace(Regex("\\s+"), " ")
-                      .trim()
-
-              private fun speak(text: String) {
-                  val clean = cleanForSpeech(text).take(3500)
-                  val engine = tts
-                  if (!ttsReady || engine == null || clean.isBlank()) {
-                      afterSpeech()
+              private fun doSpeak(text: String, lang: String) {
+                  val e = tts
+                  if (!ttsReady || e == null) {
+                      js("window.nativeSpeakDone&&nativeSpeakDone()")
                       return
                   }
-                  stopClap()
-                  engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "jarvis")
+                  e.setLanguage(Locale.forLanguageTag(lang))
+                  e.speak(text, TextToSpeech.QUEUE_FLUSH, null, "jarvis")
               }
 
-              // बोलणं संपल्यावर: सतत-मोड असेल तर पुन्हा ऐका, नाहीतर टाळीची वाट पहा
-              private fun afterSpeech() {
-                  if (autoMode) main.postDelayed({ listen() }, 400)
-                  else if (clapMode) main.postDelayed({ startClap() }, 400)
-              }
-
-              private fun stopAll() {
-                  tts?.stop()
-                  recognizer?.cancel()
-                  stopClap()
-                  if (clapMode) main.postDelayed({ startClap() }, 500)
-              }
-
-              // ======================= टाळी ओळख =======================
-              private fun toggleClap() {
-                  if (!clapMode) {
-                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                          requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
-                          return
+              // ---------------- बोललेलं ऐकणं ----------------
+              private fun startListen(lang: String) {
+                  withMic("window.nativeError&&nativeError('permission')") {
+                      clapRunning = false
+                      if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                          js("window.nativeError&&nativeError('unavailable')")
+                          return@withMic
                       }
-                      clapMode = true
-                      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                      Toast.makeText(this, "दोनदा टाळी वाजवा 👏👏", Toast.LENGTH_LONG).show()
-                      startClap()
-                  } else {
-                      clapMode = false
-                      stopClap()
-                      window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                      recognizer?.destroy()
+                      val r = SpeechRecognizer.createSpeechRecognizer(this)
+                      recognizer = r
+                      r.setRecognitionListener(object : RecognitionListener {
+                          override fun onReadyForSpeech(params: Bundle?) { js("window.nativeListenStart&&nativeListenStart()") }
+                          override fun onBeginningOfSpeech() {}
+                          override fun onRmsChanged(rmsdB: Float) {}
+                          override fun onBufferReceived(buffer: ByteArray?) {}
+                          override fun onEndOfSpeech() { js("window.nativeListenEnd&&nativeListenEnd()") }
+                          override fun onError(error: Int) { js("window.nativeError&&nativeError('$error')") }
+                          override fun onResults(results: Bundle?) {
+                              val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                              if (!text.isNullOrBlank()) js("window.nativeResult&&nativeResult(" + JSONObject.quote(text) + ")")
+                              else js("window.nativeError&&nativeError('empty')")
+                          }
+                          override fun onPartialResults(partialResults: Bundle?) {}
+                          override fun onEvent(eventType: Int, params: Bundle?) {}
+                      })
+                      val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                          putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                          putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+                      }
+                      r.startListening(i)
                   }
-                  updateButtons()
               }
 
-              private fun stopClap() {
-                  clapRunning = false
-              }
-
-              private fun startClap() {
-                  if (!clapMode || clapRunning) return
-                  clapRunning = true
-                  Thread {
-                      val rate = 16000
-                      val minBuf = AudioRecord.getMinBufferSize(
-                          rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
-                      )
-                      var rec: AudioRecord? = null
-                      try {
-                          if (minBuf > 0) {
-                              rec = AudioRecord(
-                                  MediaRecorder.AudioSource.MIC, rate,
-                                  AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 2
-                              )
-                          }
-                      } catch (e: Exception) {
-                          rec = null
-                      }
-                      if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
-                          rec?.release()
-                          clapRunning = false
-                          // माइक अजून व्यस्त असू शकतो; थोड्या वेळाने पुन्हा प्रयत्न
-                          main.postDelayed({ startClap() }, 1000)
-                          return@Thread
-                      }
-
-                      val buf = ShortArray(512)
-                      var lastClap = 0L
-                      var armed = true
-                      rec.startRecording()
-                      while (clapRunning) {
-                          val n = rec.read(buf, 0, buf.size)
-                          if (n <= 0) continue
-                          var peak = 0
-                          for (i in 0 until n) {
-                              val v = abs(buf[i].toInt())
-                              if (v > peak) peak = v
-                          }
-                          val now = SystemClock.elapsedRealtime()
-                          if (peak > clapThreshold) {
-                              if (armed) {
-                                  armed = false
-                                  if (lastClap != 0L && now - lastClap in 150..900) {
-                                      clapRunning = false
-                                      runOnUiThread { onClap() }
-                                  } else {
-                                      lastClap = now
-                                  }
+              // ---------------- टाळी ओळख ----------------
+              private fun beginClap() {
+                  withMic("window.nativeClapDenied&&nativeClapDenied()") {
+                      clapGen++
+                      val gen = clapGen
+                      clapRunning = true
+                      Thread {
+                          val rate = 16000
+                          val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                          var rec: AudioRecord? = null
+                          try {
+                              if (minBuf > 0) {
+                                  rec = AudioRecord(MediaRecorder.AudioSource.MIC, rate,
+                                      AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 2)
                               }
-                          } else if (peak < clapThreshold / 3) {
-                              armed = true
+                          } catch (e: Exception) {
+                              rec = null
                           }
-                      }
-                      try {
-                          rec.stop()
-                      } catch (e: Exception) {
-                      }
-                      rec.release()
-                  }.start()
-              }
-
-              private fun onClap() {
-                  try {
-                      ToneGenerator(AudioManager.STREAM_MUSIC, 80).startTone(ToneGenerator.TONE_PROP_BEEP, 150)
-                  } catch (e: Exception) {
+                          if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+                              rec?.release()
+                              if (gen == clapGen && clapRunning) main.postDelayed({ if (gen == clapGen) beginClap() }, 1000)
+                              return@Thread
+                          }
+                          val buf = ShortArray(512)
+                          var lastClap = 0L
+                          var armed = true
+                          rec.startRecording()
+                          while (clapRunning && gen == clapGen) {
+                              val n = rec.read(buf, 0, buf.size)
+                              if (n <= 0) continue
+                              var peak = 0
+                              for (k in 0 until n) {
+                                  val v = abs(buf[k].toInt())
+                                  if (v > peak) peak = v
+                              }
+                              val now = android.os.SystemClock.elapsedRealtime()
+                              if (peak > clapThreshold) {
+                                  if (armed) {
+                                      armed = false
+                                      if (lastClap != 0L && now - lastClap in 150..900) {
+                                          clapRunning = false
+                                          js("window.nativeClap&&nativeClap()")
+                                      } else {
+                                          lastClap = now
+                                      }
+                                  }
+                              } else if (peak < clapThreshold / 3) {
+                                  armed = true
+                              }
+                          }
+                          try { rec.stop() } catch (e: Exception) {}
+                          rec.release()
+                      }.start()
                   }
-                  main.postDelayed({ listen() }, 500)
               }
 
               override fun onPause() {
                   super.onPause()
-                  stopClap() // Android पार्श्वभूमीत माइक बंद करतो
+                  clapRunning = false   // Android पार्श्वभूमीत माइक बंद करतो
               }
 
               override fun onResume() {
                   super.onResume()
-                  if (clapMode) main.postDelayed({ startClap() }, 500)
-              }
-
-              // ======================= बोललेलं ऐकणं =======================
-              private fun listen() {
-                  stopClap()
-                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-                      return
-                  }
-                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                      Toast.makeText(this, "या फोनवर voice recognition उपलब्ध नाही", Toast.LENGTH_LONG).show()
-                      return
-                  }
-                  recognizer?.destroy()
-                  val r = SpeechRecognizer.createSpeechRecognizer(this)
-                  recognizer = r
-                  r.setRecognitionListener(object : RecognitionListener {
-                      override fun onReadyForSpeech(params: Bundle?) {
-                          Toast.makeText(this@MainActivity, "बोला…", Toast.LENGTH_SHORT).show()
-                      }
-                      override fun onBeginningOfSpeech() {}
-                      override fun onRmsChanged(rmsdB: Float) {}
-                      override fun onBufferReceived(buffer: ByteArray?) {}
-                      override fun onEndOfSpeech() {}
-                      override fun onError(error: Int) {
-                          Toast.makeText(this@MainActivity, "ऐकू आलं नाही (code $error)", Toast.LENGTH_SHORT).show()
-                          if (clapMode) main.postDelayed({ startClap() }, 500)
-                      }
-                      override fun onResults(results: Bundle?) {
-                          val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                          val text = list?.firstOrNull()
-                          if (!text.isNullOrBlank()) send(text)
-                          else if (clapMode) main.postDelayed({ startClap() }, 500)
-                      }
-                      override fun onPartialResults(partialResults: Bundle?) {}
-                      override fun onEvent(eventType: Int, params: Bundle?) {}
-                  })
-                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTags[langIndex])
-                  }
-                  r.startListening(i)
-              }
-
-              override fun onRequestPermissionsResult(
-                  requestCode: Int, permissions: Array<out String>, grantResults: IntArray
-              ) {
-                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-                  val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-                  if (granted) {
-                      if (requestCode == 2) toggleClap() else listen()
-                  }
-              }
-
-              // ======================= पाठवणं / उत्तर =======================
-              private fun send(text: String) {
-                  append("तुम्ही: $text")
-
-                  // 1) फोनवरील आदेश (ऑफलाइन, लगेच)
-                  val local = handleLocal(text)
-                  if (local != null) {
-                      append("Jarvis: $local")
-                      speak(local)
-                      return
-                  }
-
-                  // 2) इंटरनेट + AI
-                  val key = prefs().getString("key", "") ?: ""
-                  if (key.isBlank()) {
-                      askKey()
-                      if (clapMode) main.postDelayed({ startClap() }, 500)
-                      return
-                  }
-                  history.put(JSONObject().put("role", "user").put("content", text))
-                  val snapshot = JSONArray(history.toString())
-                  Thread {
-                      val result = try {
-                          callApi(key, snapshot)
-                      } catch (e: Exception) {
-                          runOnUiThread {
-                              append("त्रुटी: ${e.message}")
-                              history.remove(history.length() - 1)
-                              if (clapMode) main.postDelayed({ startClap() }, 500)
-                          }
-                          return@Thread
-                      }
-                      runOnUiThread {
-                          history.put(JSONObject().put("role", "assistant").put("content", result))
-                          saveHistory()
-                          append("Jarvis: $result")
-                          speak(result)
-                      }
-                  }.start()
-              }
-
-              private fun systemPrompt(): String {
-                  val now = SimpleDateFormat("EEEE, d MMMM yyyy, HH:mm", Locale.ENGLISH).format(Date())
-                  return "You are Jarvis, a fast, friendly personal voice assistant. " +
-                      "Reply in the same language the user speaks (Marathi, Hindi or English). " +
-                      "Answers are spoken aloud: keep them to 1-3 short sentences, no markdown, no lists, no links. " +
-                      "Use web search for anything current: news, weather, sports scores, prices, today's events. " +
-                      "Current date and time: $now. Time zone: ${TimeZone.getDefault().id}."
-              }
-
-              private fun callApi(key: String, msgs: JSONArray): String {
-                  val anthropic = key.startsWith("sk-ant-")
-                  return try {
-                      request(key, msgs, anthropic, true)
-                  } catch (e: ApiException) {
-                      // web search उपलब्ध नसेल तर साध्या AI वर परत जा
-                      if (e.code == 400 || e.code == 403 || e.code == 404) request(key, msgs, anthropic, false)
-                      else throw e
-                  }
-              }
-
-              private fun request(key: String, msgs: JSONArray, anthropic: Boolean, online: Boolean): String {
-                  val url = URL(
-                      if (anthropic) "https://api.anthropic.com/v1/messages"
-                      else "https://api.openai.com/v1/chat/completions"
-                  )
-                  val c = url.openConnection() as HttpURLConnection
-                  c.requestMethod = "POST"
-                  c.connectTimeout = 20000
-                  c.readTimeout = 90000
-                  c.doOutput = true
-                  c.setRequestProperty("content-type", "application/json")
-
-                  val body = JSONObject()
-                  if (anthropic) {
-                      c.setRequestProperty("x-api-key", key)
-                      c.setRequestProperty("anthropic-version", "2023-06-01")
-                      body.put("model", anthropicModel)
-                      body.put("max_tokens", 800)
-                      body.put("system", systemPrompt())
-                      body.put("messages", msgs)
-                      if (online) {
-                          body.put(
-                              "tools",
-                              JSONArray().put(
-                                  JSONObject()
-                                      .put("type", "web_search_20250305")
-                                      .put("name", "web_search")
-                                      .put("max_uses", 3)
-                              )
-                          )
-                      }
-                  } else {
-                      c.setRequestProperty("Authorization", "Bearer $key")
-                      val all = JSONArray()
-                      all.put(JSONObject().put("role", "system").put("content", systemPrompt()))
-                      for (i in 0 until msgs.length()) all.put(msgs.getJSONObject(i))
-                      body.put("model", if (online) openaiSearchModel else openaiModel)
-                      body.put("messages", all)
-                  }
-
-                  c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                  val code = c.responseCode
-                  val stream = if (code in 200..299) c.inputStream else c.errorStream
-                  val resp = stream?.bufferedReader()?.use { it.readText() } ?: ""
-                  if (code !in 200..299) throw ApiException(code, "HTTP $code: ${resp.take(200)}")
-
-                  val j = JSONObject(resp)
-                  val out = if (anthropic) {
-                      val blocks = j.getJSONArray("content")
-                      val sb = StringBuilder()
-                      for (i in 0 until blocks.length()) {
-                          val b = blocks.getJSONObject(i)
-                          if (b.optString("type") == "text") sb.append(b.optString("text"))
-                      }
-                      sb.toString()
-                  } else {
-                      j.getJSONArray("choices").getJSONObject(0)
-                          .getJSONObject("message").getString("content")
-                  }
-                  return out.trim().ifEmpty { "(रिकामं उत्तर आलं)" }
-              }
-
-              // ======================= इतिहास साठवणं =======================
-              private fun saveHistory() {
-                  val out = JSONArray()
-                  val start = maxOf(0, history.length() - 20)
-                  for (i in start until history.length()) out.put(history.get(i))
-                  prefs().edit().putString("history", out.toString()).apply()
-              }
-
-              private fun loadHistory() {
-                  try {
-                      val a = JSONArray(prefs().getString("history", "[]"))
-                      var i = 0
-                      while (i < a.length() && a.getJSONObject(i).getString("role") != "user") i++
-                      while (i < a.length()) {
-                          history.put(a.get(i))
-                          i++
-                      }
-                  } catch (e: Exception) {
-                  }
-              }
-
-              // ======================= फोनवरील आदेश =======================
-              private fun launch(i: Intent): Boolean = try {
-                  startActivity(i)
-                  true
-              } catch (e: Exception) {
-                  false
-              }
-
-              private fun stripWords(q: String, triggers: List<String>, stop: Set<String>): String =
-                  q.split(Regex("\\s+")).filter { tok ->
-                      tok.isNotBlank() && tok !in stop && triggers.none { tok.startsWith(it) }
-                  }.joinToString(" ")
-
-              private fun handleLocal(text: String): String? {
-                  val q = text.lowercase(Locale.ROOT)
-                  fun has(vararg w: String) = w.any { q.contains(it) }
-
-                  // टायमर
-                  if (has("टायमर", "टाइमर", "timer")) {
-                      val m = Regex("(\\d+)\\s*(मिनिट|मिनट|minute|min|सेकंद|सेकेंड|second|sec|तास|घंटा|घंटे|hour)").find(q)
-                      val n = m?.groupValues?.get(1)?.toIntOrNull()
-                      if (m != null && n != null) {
-                          val unit = m.groupValues[2]
-                          val secs = when {
-                              unit.startsWith("सेक") || unit.startsWith("sec") -> n
-                              unit.startsWith("तास") || unit.startsWith("घं") || unit.startsWith("hour") -> n * 3600
-                              else -> n * 60
-                          }
-                          val i = Intent(AlarmClock.ACTION_SET_TIMER)
-                              .putExtra(AlarmClock.EXTRA_LENGTH, secs)
-                              .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                          return if (launch(i)) t("टायमर सुरू केला", "टाइमर शुरू कर दिया", "Timer started")
-                          else t("टायमर लावता आला नाही", "टाइमर नहीं लग सका", "Could not set the timer")
-                      }
-                  }
-
-                  // अलार्म
-                  if (has("अलार्म", "alarm")) {
-                      var h = -1
-                      var min = 0
-                      val r1 = Regex("(\\d{1,2})[:.](\\d{2})").find(q)
-                      if (r1 != null) {
-                          h = r1.groupValues[1].toInt()
-                          min = r1.groupValues[2].toInt()
-                      } else {
-                          val r2 = Regex("(\\d{1,2})\\s*(am|pm|वाजता|वाजे|बजे)").find(q)
-                          if (r2 != null) h = r2.groupValues[1].toInt()
-                      }
-                      if (h in 0..23 && min in 0..59) {
-                          val pm = has("pm", "p.m", "संध्याकाळ", "रात्री", "दुपारी", "शाम", "रात", "दोपहर", "evening", "night", "afternoon")
-                          if (pm && h in 1..11) h += 12
-                          val i = Intent(AlarmClock.ACTION_SET_ALARM)
-                              .putExtra(AlarmClock.EXTRA_HOUR, h)
-                              .putExtra(AlarmClock.EXTRA_MINUTES, min)
-                              .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                          return if (launch(i)) t("अलार्म लावला", "अलार्म लगा दिया", "Alarm set")
-                          else t("अलार्म लावता आला नाही", "अलार्म नहीं लग सका", "Could not set the alarm")
-                      }
-                      return t("किती वाजताचा अलार्म लावू?", "कितने बजे का अलार्म लगाऊं?", "What time should I set the alarm for?")
-                  }
-
-                  // फोन नंबर डायल
-                  if (has("कॉल", "call", "फोन लावा", "फोन कर", "dial")) {
-                      val num = Regex("\\+?\\d[\\d\\s-]{5,}\\d").find(text)?.value?.replace(Regex("[\\s-]"), "")
-                      if (num != null) {
-                          return if (launch(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$num"))))
-                              t("डायलर उघडला, कॉल बटण दाबा", "डायलर खुल गया, कॉल बटन दबाएं", "Dialer opened, press call")
-                          else t("डायलर उघडता आला नाही", "डायलर नहीं खुल सका", "Could not open the dialer")
-                      }
-                  }
-
-                  // टॉर्च
-                  if (has("टॉर्च", "torch", "flashlight", "फ्लॅशलाइट", "फ्लैशलाइट")) {
-                      val on = !has("बंद", "off", "band")
-                      return setTorch(on)
-                  }
-
-                  // YouTube
-                  if (has("youtube", "यूट्यूब", "युट्यूब", "यु ट्यूब")) {
-                      val rest = stripWords(
-                          q,
-                          listOf("youtube", "यूट्यूब", "युट्यूब", "वर", "पर"),
-                          setOf("play", "open", "search", "on", "यु", "ट्यूब", "लावा", "लाव", "चालू", "सुरू", "करा", "उघडा", "शोधा", "चला", "चलाओ", "खोलो", "कर")
-                      )
-                      val u = if (rest.isBlank()) "https://www.youtube.com"
-                      else "https://www.youtube.com/results?search_query=" + Uri.encode(rest)
-                      return if (launch(Intent(Intent.ACTION_VIEW, Uri.parse(u))))
-                          t("YouTube उघडतो", "YouTube खोल रहा हूँ", "Opening YouTube")
-                      else t("YouTube उघडता आलं नाही", "YouTube नहीं खुल सका", "Could not open YouTube")
-                  }
-
-                  // नकाशा / मार्ग
-                  if (has("नेव्हिगेट", "नेविगेट", "navigate", "directions", "नकाशा", "रस्ता", "maps")) {
-                      val dest = stripWords(
-                          q,
-                          listOf("नेव्हिगेट", "नेविगेट", "navigate", "directions", "नकाशा", "रस्ता", "maps"),
-                          setOf("to", "go", "show", "me", "the", "for", "get", "ला", "चा", "चे", "ची", "कडे", "मला", "दाखवा", "जायचं", "जायचे", "साठी", "का", "को", "दिखाओ", "जाना", "है")
-                      )
-                      if (dest.isNotBlank()) {
-                          return if (launch(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(dest)))))
-                              t("नकाशावर $dest शोधतो", "मैप्स में $dest खोज रहा हूँ", "Searching $dest on maps")
-                          else t("नकाशा उघडता आला नाही", "मैप्स नहीं खुल सका", "Could not open maps")
-                      }
-                  }
-
-                  // वेळ
-                  if (has("किती वाजले", "वेळ काय", "what time", "what's the time", "कितने बजे", "समय क्या", "टाइम क्या", "time kya")) {
-                      val f = SimpleDateFormat("hh:mm a", Locale.ENGLISH).format(Date())
-                      return t("आत्ता वेळ $f आहे", "अभी समय $f है", "It is $f")
-                  }
-
-                  // तारीख
-                  if (has("तारीख", "today's date", "what date", "what day", "कोणता दिवस")) {
-                      val f = SimpleDateFormat("EEEE, d MMMM yyyy", Locale.forLanguageTag(langTags[langIndex])).format(Date())
-                      return t("आज $f आहे", "आज $f है", "Today is $f")
-                  }
-
-                  return null
-              }
-
-              private fun setTorch(on: Boolean): String {
-                  return try {
-                      val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-                      val id = cm.cameraIdList.firstOrNull {
-                          cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-                      }
-                      if (id == null) {
-                          t("या फोनवर टॉर्च सापडला नाही", "इस फोन में टॉर्च नहीं मिला", "No flashlight found")
-                      } else {
-                          cm.setTorchMode(id, on)
-                          if (on) t("टॉर्च चालू केला", "टॉर्च चालू किया", "Flashlight on")
-                          else t("टॉर्च बंद केला", "टॉर्च बंद किया", "Flashlight off")
-                      }
-                  } catch (e: Exception) {
-                      t("टॉर्च चालवता आला नाही", "टॉर्च नहीं चल सका", "Could not control the flashlight")
-                  }
+                  js("window.nativeResume&&nativeResume()")
               }
 
               override fun onDestroy() {
@@ -803,7 +345,510 @@ jobs:
                   tts?.shutdown()
                   super.onDestroy()
               }
+
+              private fun launch(i: Intent): Boolean = try {
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  startActivity(i)
+                  true
+              } catch (e: Exception) {
+                  false
+              }
+
+              // ============ HUD (JavaScript) ला दिसणारे फोनचे फंक्शन्स ============
+              inner class Bridge {
+                  @JavascriptInterface fun listen(lang: String) { runOnUiThread { startListen(lang) } }
+                  @JavascriptInterface fun stopListen() { runOnUiThread { recognizer?.cancel() } }
+                  @JavascriptInterface fun speak(text: String, lang: String) { runOnUiThread { doSpeak(text, lang) } }
+                  @JavascriptInterface fun stopSpeak() { runOnUiThread { tts?.stop() } }
+                  @JavascriptInterface fun startClap() { runOnUiThread { beginClap() } }
+                  @JavascriptInterface fun stopClap() { clapRunning = false }
+
+                  @JavascriptInterface fun beep(n: Int) {
+                      Thread {
+                          try {
+                              val g = ToneGenerator(AudioManager.STREAM_MUSIC, 80)
+                              repeat(n.coerceIn(1, 5)) {
+                                  g.startTone(ToneGenerator.TONE_PROP_BEEP, 180)
+                                  Thread.sleep(350)
+                              }
+                              g.release()
+                          } catch (e: Exception) {}
+                      }.start()
+                  }
+
+                  @JavascriptInterface fun timer(secs: Int): Boolean = launch(
+                      Intent(AlarmClock.ACTION_SET_TIMER)
+                          .putExtra(AlarmClock.EXTRA_LENGTH, secs)
+                          .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                  )
+
+                  @JavascriptInterface fun alarm(h: Int, m: Int): Boolean = launch(
+                      Intent(AlarmClock.ACTION_SET_ALARM)
+                          .putExtra(AlarmClock.EXTRA_HOUR, h)
+                          .putExtra(AlarmClock.EXTRA_MINUTES, m)
+                          .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                  )
+
+                  @JavascriptInterface fun dial(num: String): Boolean = launch(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$num")))
+                  @JavascriptInterface fun openUrl(u: String): Boolean = launch(Intent(Intent.ACTION_VIEW, Uri.parse(u)))
+
+                  @JavascriptInterface fun torch(on: Boolean): Boolean = try {
+                      val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                      val id = cm.cameraIdList.firstOrNull {
+                          cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                      }
+                      if (id == null) false else { cm.setTorchMode(id, on); true }
+                  } catch (e: Exception) {
+                      false
+                  }
+
+                  @JavascriptInterface fun battery(): Int =
+                      (getSystemService(Context.BATTERY_SERVICE) as BatteryManager)
+                          .getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+
+                  @JavascriptInterface fun ram(): Int {
+                      val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                      val mi = ActivityManager.MemoryInfo()
+                      am.getMemoryInfo(mi)
+                      return (100 - mi.availMem * 100 / mi.totalMem).toInt()
+                  }
+
+                  @JavascriptInterface fun keepScreen(on: Boolean) {
+                      runOnUiThread {
+                          if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                          else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                      }
+                  }
+
+                  @JavascriptInterface fun quit() { runOnUiThread { finish() } }
+              }
           }
+          EOF_JARVIS
+          mkdir -p app/src/main/assets
+          cat > app/src/main/assets/index.html <<'EOF_JARVIS'
+          <!DOCTYPE html>
+          <html lang="mr">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>JARVIS v1.0</title>
+          <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Rajdhani:wght@500;600;700&display=swap" rel="stylesheet">
+          <style>
+          *{box-sizing:border-box;margin:0}
+          html,body{height:100%;background:#00030a;overflow:hidden;font-family:'Rajdhani','Segoe UI',sans-serif;color:#dff3ff}
+          #stage{position:absolute;left:50%;top:50%;width:1672px;height:941px;transform-origin:0 0;
+           background:radial-gradient(ellipse at 50% 45%,#04265a 0%,#021436 40%,#00040f 80%)}
+          #stage:before{content:"";position:absolute;inset:0;opacity:.35;
+           background:linear-gradient(#0a5bd622 1px,transparent 1px) 0 0/60px 60px,linear-gradient(90deg,#0a5bd622 1px,transparent 1px) 0 0/60px 60px}
+          .p{position:absolute;border:2px solid #19b6ff;border-radius:6px 30px 6px 30px;
+           background:linear-gradient(160deg,rgba(0,50,110,.45),rgba(0,10,30,.7));
+           box-shadow:0 0 16px #0a7bffaa,inset 0 0 24px #0a7bff44;padding:16px 26px}
+          .p h2{font:700 25px 'Rajdhani';letter-spacing:.5px;color:#fff;padding-bottom:6px;border-bottom:1px solid #19b6ff66;margin-bottom:10px;text-shadow:0 0 8px #19b6ff}
+          .ok{color:#2dff6b;margin-right:12px;font-size:26px;text-shadow:0 0 8px #2dff6b}
+          .warn{color:#ffb020;text-shadow:0 0 8px #ffb020}
+          .row{display:flex;align-items:center;font-size:22px;height:37px;text-shadow:0 0 6px #19b6ff88}
+          #hdr{left:22px;top:20px;width:440px;height:100px;padding:10px 60px;clip-path:none}
+          #hdr b{font:900 36px 'Orbitron';font-style:italic;text-shadow:0 0 12px #19b6ff}
+          #hdr b small{font-size:24px;font-weight:700}
+          #hdr i{display:block;font-size:20px;margin-top:-2px}
+          #clock{left:1182px;top:28px;width:470px;height:125px;text-align:center;padding:8px}
+          #clock .t{font:900 54px 'Orbitron';text-shadow:0 0 14px #19b6ff;margin-top:-2px}
+          #clock .d{font:600 24px 'Rajdhani';letter-spacing:.5px}
+          #sys{left:22px;top:135px;width:432px;height:245px}
+          #voice{left:22px;top:408px;width:445px;height:195px}
+          #quick{left:22px;top:634px;width:445px;height:172px}
+          #rt{left:1205px;top:185px;width:447px;height:245px}
+          #map{left:1205px;top:455px;width:447px;height:215px}
+          #notif{left:1205px;top:698px;width:447px;height:160px}
+          #bar{left:22px;top:858px;width:480px;height:55px;padding:0 20px 0 90px;display:flex;align-items:center;font-style:italic;font-size:21px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;border-radius:6px 20px 6px 20px}
+          #bar span{overflow:hidden;text-overflow:ellipsis}
+          .stripes{position:absolute;left:14px;top:8px;width:70px;height:36px;background:repeating-linear-gradient(115deg,#19b6ff 0 9px,transparent 9px 17px);filter:drop-shadow(0 0 6px #19b6ff)}
+          #mic{position:absolute;left:46px;top:62px;width:116px;height:116px;border-radius:50%;border:3px solid #19b6ff;background:radial-gradient(#06407e,#021a3c);cursor:pointer;display:grid;place-items:center;box-shadow:0 0 18px #19b6ff,inset 0 0 18px #19b6ff66}
+          #mic.on{animation:pulse 1s infinite;border-color:#2dff6b;box-shadow:0 0 28px #2dff6b}
+          @keyframes pulse{50%{transform:scale(1.07)}}
+          #wave{position:absolute;left:210px;top:62px}
+          #listen{position:absolute;left:210px;top:140px;width:230px;text-align:center;font-size:21px}
+          .qa{display:flex;justify-content:space-between;padding:0 8px;margin-top:6px}
+          .qa div{text-align:center;cursor:pointer;font-size:21px;width:80px}
+          .qa div:hover{filter:drop-shadow(0 0 10px #fff)}
+          .qa svg{display:block;margin:0 auto 4px;width:50px;height:50px;stroke:#3bb8ff;fill:none;stroke-width:3;stroke-linecap:round;stroke-linejoin:round;filter:drop-shadow(0 0 6px #19b6ff)}
+          .meter{display:flex;align-items:center;font-size:22px;justify-content:space-between;width:195px}
+          .bar{height:11px;width:195px;border:1px solid #19b6ff88;border-radius:6px;margin:2px 0 14px;background:#021030}
+          .bar i{display:block;height:100%;border-radius:6px;background:linear-gradient(90deg,#16a7ff,#59e0ff);box-shadow:0 0 8px #19b6ff;transition:width .8s}
+          #rt canvas{position:absolute;right:20px;border:1px solid #19b6ff44}
+          #notif .row{justify-content:center;margin-top:6px}
+          #nl{max-height:84px;overflow:auto;font-size:20px}
+          #nl div{padding:2px 0}
+          #ring{position:absolute;left:485px;top:-20px;width:700px;height:700px;filter:drop-shadow(0 0 12px #0a7bff)}
+          .spin{transform-origin:350px 350px;animation:sp 40s linear infinite}
+          .spin2{transform-origin:350px 350px;animation:sp 60s linear infinite reverse}
+          .spin3{transform-origin:350px 350px;animation:sp 25s linear infinite}
+          @keyframes sp{to{transform:rotate(360deg)}}
+          #title{position:absolute;left:560px;width:550px;top:355px;text-align:center}
+          #title b{font:900 86px 'Orbitron';letter-spacing:1px;color:#fff;text-shadow:0 0 18px #19b6ff,0 0 40px #0a7bff}
+          #title div{font:700 33px 'Rajdhani';color:#2dff6b;margin-top:-6px;text-shadow:0 0 10px #2dff6b}
+          #title div.off{color:#7a8aa0;text-shadow:none}
+          #title div:before{content:"";display:inline-block;width:27px;height:27px;border-radius:50%;background:#2dff6b;margin-right:14px;vertical-align:-3px;box-shadow:0 0 14px #2dff6b}
+          #title div.off:before{background:#667;box-shadow:none}
+          #logo{position:absolute;left:775px;top:245px}
+          #beam{position:absolute;left:660px;top:560px;width:350px;height:260px;background:linear-gradient(#1aa5ff00,#1aa5ff66);clip-path:polygon(25% 0,75% 0,100% 100%,0 100%);filter:blur(6px)}
+          .pl{position:absolute;border:3px solid #19b6ff;border-radius:50%;left:50%;transform:translateX(-50%);box-shadow:0 0 18px #19b6ff,inset 0 0 18px #19b6ff88}
+          #globe{position:absolute;left:712px;top:560px}
+          #reply{position:absolute;left:540px;top:610px;width:600px;max-height:220px;overflow:auto;background:rgba(0,14,40,.92);border:2px solid #19b6ff;border-radius:6px 24px 6px 24px;padding:14px 22px;font-size:22px;line-height:1.3;box-shadow:0 0 24px #0a7bff;display:none;z-index:5;cursor:pointer;white-space:pre-wrap}
+          #cmd{position:absolute;left:590px;top:866px;width:500px;height:44px;background:rgba(0,20,55,.8);border:2px solid #19b6ff;border-radius:22px;color:#fff;font:600 21px 'Rajdhani';padding:0 20px;outline:none;box-shadow:0 0 12px #0a7bff}
+          #cmd::placeholder{color:#6fb8e8}
+          #modal{position:fixed;inset:0;background:#000b;display:none;place-items:center;z-index:50}
+          #modal .box{width:min(460px,92vw);background:#01142f;border:2px solid #19b6ff;border-radius:8px 28px 8px 28px;padding:24px;box-shadow:0 0 30px #0a7bff;font-size:19px}
+          #modal label{display:block;margin:12px 0 4px}
+          #modal input,#modal select{width:100%;padding:9px 12px;background:#021a3c;color:#fff;border:1px solid #19b6ff;border-radius:6px;font:600 17px 'Rajdhani'}
+          #modal button{margin-top:18px;margin-right:8px;padding:9px 22px;background:#0a5fd0;color:#fff;border:1px solid #6fd0ff;border-radius:6px;font:700 18px 'Rajdhani';cursor:pointer}
+          #modal a{color:#59e0ff}
+          #chips{position:absolute;left:520px;top:822px;width:640px;display:flex;gap:8px;justify-content:center;z-index:4}
+          #chips button{height:34px;padding:0 14px;background:rgba(0,40,100,.75);color:#dff3ff;border:1px solid #19b6ff;border-radius:17px;font:700 17px 'Rajdhani';cursor:pointer;box-shadow:0 0 8px #0a7bff88}
+          #chips button.on{background:#0a7b3c;border-color:#2dff6b;box-shadow:0 0 10px #2dff6b}
+          </style>
+          </head>
+          <body>
+          <div id="stage">
+            <div class="p" id="hdr"><b>JARVIS <small>v1.0</small></b><i>Artificial Intelligence Assistant</i></div>
+
+            <div class="p" id="sys"><h2>SYSTEM STATUS</h2>
+              <div class="row"><span class="ok">✔</span>All Systems Operational</div>
+              <div class="row"><span class="ok" id="sNet">✔</span>Network Connected</div>
+              <div class="row"><span class="ok" id="sVoice">✔</span>Voice Ready</div>
+              <div class="row"><span class="ok" id="sAI">✔</span><span id="sAIt">AI Core Active</span></div>
+            </div>
+
+            <div class="p" id="voice"><h2 style="margin:0;border:0;font-size:24px">VOICE COMMAND</h2>
+              <div id="mic" title="बोलण्यासाठी क्लिक करा"><svg width="54" height="72" viewBox="0 0 54 72" fill="none" stroke="#6fd0ff" stroke-width="5" stroke-linecap="round"><rect x="17" y="4" width="20" height="38" rx="10" fill="#6fd0ff55"/><path d="M8 34c0 12 8 20 19 20s19-8 19-20M27 54v14M16 68h22"/></svg></div>
+              <canvas id="wave" width="235" height="72"></canvas>
+              <div id="listen">Tap mic to speak</div>
+            </div>
+
+            <div class="p" id="quick"><h2 style="margin:0 0 8px;border:0;font-size:24px">QUICK ACCESS</h2>
+              <div class="qa">
+                <div id="qHome"><svg viewBox="0 0 50 50"><path d="M5 25 25 6l20 19M11 22v21h10V31h8v12h10V22" fill="#3bb8ff66"/></svg>Home</div>
+                <div id="qSet"><svg viewBox="0 0 50 50"><circle cx="25" cy="25" r="8"/><path d="M25 4v7M25 39v7M4 25h7M39 25h7M10 10l5 5M35 35l5 5M40 10l-5 5M15 35l-5 5" stroke-width="5"/></svg>Settings</div>
+                <div id="qRep"><svg viewBox="0 0 50 50"><path d="M8 42V28M20 42V16M32 42V22M44 42V6" stroke-width="7"/></svg>Reports</div>
+                <div id="qExit"><svg viewBox="0 0 50 50"><path d="M14 11a19 19 0 1 0 22 0M25 4v21"/></svg>Exit</div>
+              </div>
+            </div>
+
+            <div class="p" id="bar"><div class="stripes"></div><span id="barTxt">"I'm JARVIS. How can I help you today?"</span></div>
+
+            <div class="p" id="clock"><div class="t" id="tm">00:00:00</div><div class="d" id="dt"></div></div>
+            <svg style="position:absolute;left:1510px;top:20px" width="145" height="145" viewBox="0 0 145 145" fill="none" stroke="#19b6ff" stroke-width="4"><circle cx="72" cy="72" r="64" stroke-width="2" opacity=".6"/><g class="spin3" style="transform-origin:72px 72px"><circle cx="72" cy="72" r="50" stroke-dasharray="60 20 30 20" stroke-width="7"/></g><circle cx="72" cy="72" r="30" stroke-width="2"/><circle cx="72" cy="72" r="4" fill="#59e0ff"/></svg>
+
+            <div class="p" id="rt"><h2>REAL-TIME DATA</h2>
+              <div class="meter"><span>CPU Usage</span><span id="cpuV">: 18%</span></div><div class="bar"><i id="cpuB" style="width:18%"></i></div>
+              <div class="meter"><span>RAM Usage</span><span id="ramV">: 42%</span></div><div class="bar"><i id="ramB" style="width:42%"></i></div>
+              <div class="meter"><span>Battery</span><span id="batV">: 87%</span></div><div class="bar"><i id="batB" style="width:87%"></i></div>
+              <canvas id="c1" width="175" height="115" style="top:48px"></canvas>
+              <canvas id="c2" width="175" height="62" style="top:172px"></canvas>
+            </div>
+
+            <div class="p" id="map"><h2 style="margin:0 0 4px;border:0;font-size:23px">WORLD MAP</h2><canvas id="mapc" width="400" height="150" style="position:absolute;left:20px;top:44px"></canvas></div>
+
+            <div class="p" id="notif"><h2 style="font-size:23px">🔔 NOTIFICATIONS</h2>
+              <div class="row" id="nNone"><span class="ok" style="font-size:24px">✔</span>No New Notifications</div><div id="nl"></div></div>
+
+            <svg id="ring" viewBox="0 0 700 700" fill="none">
+              <g class="spin2"><circle cx="350" cy="350" r="332" stroke="#19b6ff" stroke-width="2" stroke-dasharray="3 9" opacity=".8"/></g>
+              <g class="spin"><circle cx="350" cy="350" r="296" stroke="#19b6ff" stroke-width="16" stroke-dasharray="2 5"/></g>
+              <g class="spin3"><circle cx="350" cy="350" r="262" stroke="#1d8dff" stroke-width="26" stroke-dasharray="230 40 120 60 300 30 80 50"/></g>
+              <circle cx="350" cy="350" r="236" stroke="#19b6ff" stroke-width="2"/>
+              <g class="spin2"><circle cx="350" cy="350" r="214" stroke="#4fc8ff" stroke-width="14" stroke-dasharray="8 4 60 6 14 6 120 10"/></g>
+              <circle cx="350" cy="350" r="180" stroke="#19b6ff" stroke-width="2" opacity=".8"/>
+              <g class="spin"><circle cx="350" cy="350" r="196" stroke="#19b6ff" stroke-width="6" stroke-dasharray="40 300"/></g>
+            </svg>
+            <svg id="logo" width="120" height="110" viewBox="0 0 120 110" fill="none" stroke="#bfeaff" stroke-width="7" stroke-linejoin="round" style="filter:drop-shadow(0 0 10px #19b6ff)">
+              <path d="M60 6 108 30v50L60 104 12 80V30Z" fill="#19b6ff33"/><path d="M30 38h60L60 90Z" fill="#19b6ff55"/><circle cx="60" cy="52" r="9" fill="#fff"/></svg>
+            <div id="title"><b>JARVIS</b><div id="online">ONLINE</div></div>
+            <div id="beam"></div>
+            <div class="pl" style="top:760px;width:430px;height:90px;opacity:.7"></div>
+            <div class="pl" style="top:790px;width:280px;height:56px"></div>
+            <div class="pl" style="top:806px;width:150px;height:30px;background:#19b6ff55"></div>
+            <canvas id="globe" width="240" height="240"></canvas>
+            <div id="chips"><button id="chClap"></button><button id="chAuto"></button><button id="chLang"></button><button id="chClear">🗑 Clear</button><button id="chStop">⏹ Stop</button></div>
+            <div id="reply" title="बंद करण्यासाठी क्लिक करा"></div>
+            <input id="cmd" placeholder="Type a command and press Enter… (किंवा माइकवर बोला)" autocomplete="off">
+          </div>
+
+          <div id="modal"><div class="box">
+            <h2 style="font-family:Orbitron;font-size:20px;margin-bottom:6px">⚙ SETTINGS</h2>
+            <label>API Key: Gemini / Anthropic (sk-ant-) / OpenAI (sk-) — <a href="https://aistudio.google.com/apikey" target="_blank">Gemini key मोफत</a></label>
+            <input id="kKey" type="password" placeholder="AIza... / sk-ant-... / sk-...">
+            <label>Gemini Model (फक्त Gemini key साठी)</label><input id="kModel" placeholder="gemini-2.5-flash">
+            <label>Voice / भाषा</label>
+            <select id="kLang"><option value="mr-IN">मराठी (mr-IN)</option><option value="hi-IN">हिंदी (hi-IN)</option><option value="en-IN">English (en-IN)</option><option value="en-US">English (en-US)</option></select>
+            <button id="kSave">Save</button><button id="kClose" style="background:#123">Close</button>
+          </div></div>
+
+          <script>
+          const $=s=>document.querySelector(s), LS=localStorage;
+          const cfg=()=>({key:LS.jv_key||'',model:LS.jv_model||'gemini-2.5-flash',lang:LS.jv_lang||'mr-IN'});
+          let power=true, listening=false, chats=0, hist=[];
+          const NA=!!window.Android; // true = Android APK आत चालू आहे
+          const stopTTS=()=>{try{NA?Android.stopSpeak():speechSynthesis.cancel()}catch(e){}};
+
+          /* ---- scale stage to window ---- */
+          function fit(){const s=Math.min(innerWidth/1672,innerHeight/941),st=$('#stage');
+           st.style.transform=`scale(${s}) translate(-50%,-50%)`;st.style.left='50%';st.style.top='50%';
+           st.style.transformOrigin='0 0';st.style.translate='0 0';
+           st.style.marginLeft=(-1672*s/2)+'px';st.style.marginTop=(-941*s/2)+'px';st.style.transform=`scale(${s})`;}
+          addEventListener('resize',fit);fit();
+
+          /* ---- clock ---- */
+          function tick(){const n=new Date();
+           $('#tm').textContent=n.toLocaleTimeString('en-GB');
+           $('#dt').textContent=n.toLocaleDateString('en-US',{weekday:'short',month:'short',day:'2-digit',year:'numeric'});}
+          setInterval(tick,1000);tick();
+
+          /* ---- notifications ---- */
+          function notify(t){$('#nNone').style.display='none';const d=document.createElement('div');
+           d.textContent='• '+t;$('#nl').prepend(d);$('#notif h2').style.marginBottom='4px';}
+
+          /* ---- land map ---- */
+          const LAND=[
+          [[-168,66],[-141,70],[-110,73],[-80,72],[-62,60],[-55,50],[-67,44],[-76,35],[-81,25],[-97,26],[-97,19],[-88,16],[-83,9],[-78,8],[-86,12],[-96,15],[-105,20],[-112,29],[-117,32],[-124,40],[-125,49],[-135,58],[-150,60],[-165,60]],
+          [[-55,60],[-45,60],[-20,70],[-20,82],[-60,82],[-72,76]],
+          [[-78,8],[-62,11],[-50,0],[-35,-6],[-40,-22],[-48,-28],[-58,-38],[-65,-42],[-68,-52],[-74,-50],[-73,-38],[-71,-18],[-81,-6],[-80,0]],
+          [[-10,36],[-9,43],[-2,48],[5,52],[10,55],[5,62],[15,69],[30,71],[60,70],[100,78],[140,72],[170,70],[180,65],[160,58],[142,52],[140,45],[130,35],[122,30],[120,22],[108,20],[106,10],[100,13],[100,2],[98,8],[92,20],[80,15],[77,8],[72,20],[67,25],[57,25],[56,18],[44,12],[35,28],[35,35],[28,37],[26,40],[20,40],[16,38],[12,44],[3,43],[-5,36]],
+          [[-17,21],[-10,35],[10,37],[32,31],[35,28],[43,12],[51,12],[40,-5],[40,-15],[33,-27],[20,-35],[12,-18],[9,-1],[8,5],[-8,4],[-17,14]],
+          [[114,-22],[122,-18],[131,-12],[142,-11],[146,-19],[153,-27],[150,-37],[140,-38],[130,-32],[115,-34]],
+          [[-5,50],[2,51],[-2,58],[-6,56]],[[130,32],[141,38],[142,45],[138,37]],[[95,5],[105,-6],[115,-8],[108,-1],[100,3]]
+          ];
+          function inPoly(x,y,p){let c=false;for(let i=0,j=p.length-1;i<p.length;j=i++){
+           if((p[i][1]>y)!=(p[j][1]>y)&&x<(p[j][0]-p[i][0])*(y-p[i][1])/(p[j][1]-p[i][1])+p[i][0])c=!c}return c}
+          const isLand=(lo,la)=>LAND.some(p=>inPoly(lo,la,p));
+
+          (function(){const c=$('#mapc'),x=c.getContext('2d'),W=c.width,H=c.height;
+           for(let px=3;px<W;px+=5)for(let py=3;py<H;py+=5){
+            const lo=px/W*360-180,la=82-py/H*140;
+            if(isLand(lo,la)){x.fillStyle=`rgba(${40+Math.random()*40|0},${130+Math.random()*60|0},255,${.45+Math.random()*.55})`;
+             x.beginPath();x.arc(px,py,1.9,0,7);x.fill();}}})();
+
+          /* ---- globe ---- */
+          const G=$('#globe'),gx=G.getContext('2d'),pts=[];
+          for(let la=-85;la<=85;la+=5)for(let lo=-180;lo<180;lo+=5)pts.push([lo,la,isLand(lo,la)]);
+          function globe(t){gx.clearRect(0,0,240,240);const R=112,cx=120,cy=120,rot=t*0.012;
+           const g=gx.createRadialGradient(cx-30,cy-30,10,cx,cy,R);g.addColorStop(0,'#1a7fe066');g.addColorStop(1,'#04205588');
+           gx.fillStyle=g;gx.beginPath();gx.arc(cx,cy,R,0,7);gx.fill();
+           gx.strokeStyle='#6fd0ff';gx.lineWidth=2;gx.shadowColor='#19b6ff';gx.shadowBlur=12;gx.stroke();gx.shadowBlur=0;
+           for(const [lo,la,land] of pts){const l=(lo-rot)*Math.PI/180,p=la*Math.PI/180,z=Math.cos(p)*Math.cos(l);
+            if(z<=0)continue;if(!land&&((lo+la)/5)%2)continue;
+            const X=cx+R*Math.cos(p)*Math.sin(l),Y=cy-R*Math.sin(p);
+            gx.fillStyle=land?`rgba(120,215,255,${.5+z*.5})`:`rgba(40,120,220,${.25*z})`;
+            gx.beginPath();gx.arc(X,Y,land?2:1.2,0,7);gx.fill();}}
+
+          /* ---- waveform + charts ---- */
+          const W=$('#wave'),wx=W.getContext('2d');
+          function wave(t){wx.clearRect(0,0,235,72);const amp=listening?1:.25;
+           for(let i=0;i<46;i++){const h=(Math.abs(Math.sin(t*.004*(1+i%5*.3)+i))*.7+.15*Math.random())*34*amp*(1-Math.abs(i-23)/40)+2;
+            wx.fillStyle='#2fb8ff';wx.shadowColor='#19b6ff';wx.shadowBlur=6;wx.fillRect(i*5,36-h,2.5,h*2);}}
+          const cpuH=Array(40).fill(18),ramH=Array(40).fill(42);
+          function line(c,a){const x=c.getContext('2d'),w=c.width,h=c.height;x.clearRect(0,0,w,h);
+           x.strokeStyle='#19b6ff33';x.lineWidth=1;for(let i=1;i<4;i++){x.beginPath();x.moveTo(0,h*i/4);x.lineTo(w,h*i/4);x.stroke()}
+           x.beginPath();a.forEach((v,i)=>x[i?'lineTo':'moveTo'](i*w/(a.length-1),h-v/100*h*1.1));
+           x.strokeStyle='#3ba8ff';x.lineWidth=2;x.stroke();x.lineTo(w,h);x.lineTo(0,h);x.fillStyle='#1a6fd033';x.fill();}
+          function frame(t){globe(t/16);wave(t);requestAnimationFrame(frame)}requestAnimationFrame(frame);
+
+          /* ---- system data ---- */
+          let cpu=18,ram=42;
+          function sys(){if(!power)return;
+           cpu=Math.max(4,Math.min(95,cpu+(Math.random()-.5)*14));
+           ram=NA?Android.ram():performance.memory?performance.memory.usedJSHeapSize/performance.memory.jsHeapSizeLimit*100:Math.max(30,Math.min(70,ram+(Math.random()-.5)*3));
+           cpuH.push(cpu);cpuH.shift();ramH.push(ram);ramH.shift();
+           $('#cpuV').textContent=': '+Math.round(cpu)+'%';$('#cpuB').style.width=cpu+'%';
+           $('#ramV').textContent=': '+Math.round(ram)+'%';$('#ramB').style.width=ram+'%';
+           line($('#c1'),cpuH);line($('#c2'),ramH);
+           if(NA){const v=Android.battery();$('#batV').textContent=': '+v+'%';$('#batB').style.width=v+'%'}
+           $('#sNet').textContent=navigator.onLine?'✔':'✖';$('#sNet').className=navigator.onLine?'ok':'ok warn';}
+          setInterval(sys,1200);sys();
+          if(navigator.getBattery)navigator.getBattery().then(b=>{const u=()=>{const v=Math.round(b.level*100);$('#batV').textContent=': '+v+'%';$('#batB').style.width=v+'%'};u();b.onlevelchange=u;});
+
+          /* ---- AI status ---- */
+          function aiStatus(){const ok=!!cfg().key;$('#sAIt').textContent=ok?'AI Core Active':'AI Core: API key needed';
+           $('#sAI').textContent=ok?'✔':'!';$('#sAI').className=ok?'ok':'ok warn';}
+          aiStatus();
+
+          /* ---- speech ---- */
+          const SR=window.SpeechRecognition||window.webkitSpeechRecognition;let rec;
+          const CLAP_TH=0.3;                         // टाळी संवेदनशीलता (कमी = जास्त संवेदनशील)
+          const LANGS=['mr-IN','hi-IN','en-IN'],LN=['मराठी','हिंदी','English'];
+          let clapMode=false,autoMode=false,clapRun=false,actx,astream,wl,torchTrack;
+          const lang=()=>cfg().lang,li=()=>({'mr-IN':0,'hi-IN':1}[lang()]??2);
+          const T=(mr,hi,en)=>[mr,hi,en][li()];
+          if(!SR&&!NA){$('#sVoice').textContent='✖';$('#sVoice').className='ok warn';}
+
+          function esc(s){return s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
+          function show(t){const r=$('#reply');
+           r.innerHTML=esc(t).replace(/https?:\/\/\S+/g,u=>`<a href="${u}" target="_blank" style="color:#59e0ff">${u}</a>`);
+           r.style.display='block';const s=t.replace(/\s+/g,' ');$('#barTxt').textContent='"'+(s.length>48?s.slice(0,48)+'…':s)+'"';}
+          function speak(t){stopClap();
+           const s=t.replace(/\[([^\]]*)\]\([^)]*\)/g,'$1').replace(/https?:\/\/\S+/g,'').replace(/[*#`_>~|]/g,' ').replace(/\s+/g,' ').trim().slice(0,3500);
+           if(!s){afterSpeech();return}
+           if(NA){Android.speak(s,lang());return}
+           if(!window.speechSynthesis){afterSpeech();return}
+           speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(s);u.lang=lang();
+           u.onend=afterSpeech;u.onerror=e=>{if(e.error!=='interrupted'&&e.error!=='canceled')afterSpeech()};speechSynthesis.speak(u);}
+          function afterSpeech(){if(!power)return;if(autoMode)setTimeout(listen,400);else if(clapMode)setTimeout(startClap,400)}
+          function setListen(on){listening=on;$('#mic').classList.toggle('on',on);$('#listen').textContent=on?'Listening...':'Tap mic to speak';}
+
+          function listen(){
+           if(!power)return;stopClap();
+           if(NA){Android.listen(lang());return}
+           if(!SR){notify('या ब्राउझरमध्ये voice नाही. Chrome वापरा.');return}
+           try{rec&&rec.abort()}catch(e){}
+           let got=false;rec=new SR();rec.lang=lang();rec.interimResults=false;
+           rec.onstart=()=>setListen(true);
+           rec.onend=()=>{setListen(false);if(!got&&clapMode)setTimeout(startClap,500)};
+           rec.onerror=e=>{setListen(false);notify('ऐकू आलं नाही ('+e.error+')');if(clapMode)setTimeout(startClap,500)};
+           rec.onresult=e=>{got=true;ask(e.results[0][0].transcript)};
+           try{rec.start()}catch(e){}}
+          $('#mic').onclick=()=>{if(listening){if(NA)Android.stopListen();else rec&&rec.stop();return}stopTTS();listen()};
+
+          /* ---- clap detection (दोनदा टाळी) ---- */
+          async function startClap(){
+           if(!clapMode||clapRun||!power)return;clapRun=true;
+           if(NA){Android.keepScreen(true);Android.startClap();return}
+           try{
+            if(!astream)astream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+            actx=actx||new(window.AudioContext||window.webkitAudioContext)();await actx.resume();
+            try{wl=await navigator.wakeLock.request('screen')}catch(e){}
+            const src=actx.createMediaStreamSource(astream),an=actx.createAnalyser();an.fftSize=1024;src.connect(an);
+            const buf=new Float32Array(an.fftSize);let last=0,armed=true;
+            const loop=()=>{if(!clapRun){src.disconnect();return}
+             an.getFloatTimeDomainData(buf);let pk=0;for(const v of buf){const a=Math.abs(v);if(a>pk)pk=a}
+             const now=performance.now();
+             if(pk>CLAP_TH){if(armed){armed=false;if(last&&now-last>150&&now-last<900){clapRun=false;src.disconnect();onClap();return}last=now}}
+             else if(pk<CLAP_TH/3)armed=true;
+             requestAnimationFrame(loop)};
+            loop();
+           }catch(e){clapRun=false;clapMode=false;chips();notify('टाळीसाठी माइक परवानगी द्या')}}
+          function stopClap(){clapRun=false;if(NA)Android.stopClap();if(/Android/i.test(navigator.userAgent)&&astream){astream.getTracks().forEach(t=>t.stop());astream=null}}
+          function beep(n=1,f=880){if(NA){Android.beep(n);return}try{actx=actx||new(window.AudioContext||window.webkitAudioContext)();
+           for(let i=0;i<n;i++){const o=actx.createOscillator(),g=actx.createGain();o.frequency.value=f;o.connect(g);g.connect(actx.destination);
+            g.gain.value=.15;o.start(actx.currentTime+i*.35);o.stop(actx.currentTime+i*.35+.18)}}catch(e){}}
+          function onClap(){beep(1);setTimeout(listen,500)}
+          document.addEventListener('visibilitychange',()=>{if(document.hidden)stopClap();else if(clapMode)setTimeout(startClap,500)});
+
+          /* ---- chips: Clap / Auto / Lang / Clear / Stop ---- */
+          function chips(){
+           $('#chClap').textContent='👏 Clap: '+(clapMode?'ON':'OFF');$('#chClap').classList.toggle('on',clapMode);
+           $('#chAuto').textContent='🔁 Auto: '+(autoMode?'ON':'OFF');$('#chAuto').classList.toggle('on',autoMode);
+           $('#chLang').textContent='🌐 '+LN[li()];}
+          $('#chClap').onclick=()=>{clapMode=!clapMode;if(clapMode){notify('दोनदा टाळी वाजवा 👏👏 (टॅब उघडा ठेवा)');startClap()}else{stopClap();wl&&wl.release&&wl.release()}chips()};
+          $('#chAuto').onclick=()=>{autoMode=!autoMode;chips()};
+          $('#chLang').onclick=()=>{LS.jv_lang=LANGS[(li()+1)%3];chips();notify('भाषा: '+LN[li()])};
+          $('#chClear').onclick=()=>{hist=[];saveHist();$('#reply').style.display='none';notify('चॅट साफ केलं')};
+          $('#chStop').onclick=stopAll;
+          function stopAll(){stopTTS();try{NA?Android.stopListen():rec&&rec.abort()}catch(e){}stopClap();setListen(false);if(clapMode)setTimeout(startClap,500)}
+
+          /* ---- history (शेवटचे 20 संदेश साठवले जातात) ---- */
+          function saveHist(){LS.jv_hist=JSON.stringify(hist.slice(-20))}
+          try{hist=JSON.parse(LS.jv_hist||'[]');while(hist.length&&hist[0].role!=='user')hist.shift()}catch(e){hist=[]}
+
+          /* ---- phone-style local commands ---- */
+          const has=(q,...w)=>w.some(x=>q.includes(x));
+          const strip=(q,trg,stop)=>q.split(/\s+/).filter(t=>t&&!stop.includes(t)&&!trg.some(x=>t.startsWith(x))).join(' ');
+          function ring(msg){beep(3);notify('⏰ '+msg);show(msg);speak(msg)}
+          function armAlarm(ts,save){
+           if(save){const a=JSON.parse(LS.jv_al||'[]');a.push(ts);LS.jv_al=JSON.stringify(a)}
+           setTimeout(()=>{LS.jv_al=JSON.stringify(JSON.parse(LS.jv_al||'[]').filter(x=>x!==ts));ring(T('अलार्म वाजतोय!','अलार्म बज रहा है!','Alarm!'))},Math.max(0,ts-Date.now()))}
+          JSON.parse(LS.jv_al||'[]').filter(x=>x>Date.now()).forEach(x=>armAlarm(x,false));
+          async function torch(on){
+           if(NA){return Android.torch(on)?(on?T('टॉर्च चालू केला','टॉर्च चालू किया','Flashlight on'):T('टॉर्च बंद केला','टॉर्च बंद किया','Flashlight off')):T('टॉर्च चालवता आला नाही','टॉर्च नहीं चल सका','Could not control the flashlight')}
+           try{if(!on){torchTrack&&torchTrack.stop();torchTrack=null;return T('टॉर्च बंद केला','टॉर्च बंद किया','Flashlight off')}
+            const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}}),tr=s.getVideoTracks()[0];
+            if(!(tr.getCapabilities&&tr.getCapabilities().torch)){tr.stop();return T('या डिव्हाइसवर टॉर्च सपोर्ट नाही (फोन + Chrome वापरा)','इस डिवाइस पर टॉर्च सपोर्ट नहीं (फोन + Chrome)','Flashlight not supported here (use phone + Chrome)')}
+            await tr.applyConstraints({advanced:[{torch:true}]});torchTrack=tr;return T('टॉर्च चालू केला','टॉर्च चालू किया','Flashlight on')}
+           catch(e){return T('टॉर्च चालवता आला नाही','टॉर्च नहीं चल सका','Could not control the flashlight')}}
+          function openUrl(u,msg){if(NA)return Android.openUrl(u)?msg:msg+'\n'+u;const w=window.open(u,'_blank');return w?msg:msg+'\n'+u}
+          async function local(text){
+           const q=text.toLowerCase(),H=(...w)=>has(q,...w);
+           if(H('टायमर','टाइमर','timer')){
+            const m=q.match(/(\d+)\s*(मिनिट|मिनट|minute|min|सेकंद|सेकेंड|second|sec|तास|घंटा|घंटे|hour)/);
+            if(m){const n=+m[1],u=m[2],s=/^(सेक|sec)/.test(u)?n:/^(तास|घं|hour)/.test(u)?n*3600:n*60;
+             if(NA)return Android.timer(s)?T('टायमर सुरू केला','टाइमर शुरू कर दिया','Timer started'):T('टायमर लावता आला नाही','टाइमर नहीं लग सका','Could not set the timer');
+             setTimeout(()=>ring(T('टायमर संपला','टाइमर पूरा हुआ','Timer finished')),s*1000);
+             return T('टायमर सुरू केला','टाइमर शुरू कर दिया','Timer started')}}
+           if(H('अलार्म','alarm')){
+            let h=-1,mi=0,r=q.match(/(\d{1,2})[:.](\d{2})/);
+            if(r){h=+r[1];mi=+r[2]}else{r=q.match(/(\d{1,2})\s*(am|pm|वाजता|वाजे|बजे)/);if(r)h=+r[1]}
+            if(h>=0&&h<=23&&mi<60){
+             if(H('pm','p.m','संध्याकाळ','रात्री','दुपारी','शाम','रात','दोपहर','evening','night','afternoon')&&h>=1&&h<=11)h+=12;
+             if(NA)return Android.alarm(h,mi)?T('अलार्म लावला','अलार्म लगा दिया','Alarm set'):T('अलार्म लावता आला नाही','अलार्म नहीं लग सका','Could not set the alarm');
+             const d=new Date();d.setHours(h,mi,0,0);if(d<=Date.now())d.setDate(d.getDate()+1);armAlarm(d.getTime(),true);
+             return T('अलार्म लावला (हे पेज उघडं ठेवा)','अलार्म लगा दिया (यह पेज खुला रखें)','Alarm set (keep this page open)')}
+            return T('किती वाजताचा अलार्म लावू?','कितने बजे का अलार्म लगाऊं?','What time should I set the alarm for?')}
+           if(H('कॉल','call','फोन लावा','फोन कर','dial')){
+            const n=text.match(/\+?\d[\d\s-]{5,}\d/);
+            if(n){const num=n[0].replace(/[\s-]/g,'');if(NA)Android.dial(num);else location.href='tel:'+num;return T('डायलर उघडला, कॉल बटण दाबा','डायलर खुल गया, कॉल बटन दबाएं','Dialer opened, press call')}}
+           if(H('टॉर्च','torch','flashlight','फ्लॅशलाइट','फ्लैशलाइट'))return torch(!H('बंद','off','band'));
+           if(H('youtube','यूट्यूब','युट्यूब','यु ट्यूब')){
+            const rest=strip(q,['youtube','यूट्यूब','युट्यूब','वर','पर'],['play','open','search','on','यु','ट्यूब','लावा','लाव','चालू','सुरू','करा','उघडा','शोधा','चला','चलाओ','खोलो','कर']);
+            return openUrl(rest?'https://www.youtube.com/results?search_query='+encodeURIComponent(rest):'https://www.youtube.com',T('YouTube उघडतो','YouTube खोल रहा हूँ','Opening YouTube'))}
+           if(H('नेव्हिगेट','नेविगेट','navigate','directions','नकाशा','रस्ता','maps')){
+            const d=strip(q,['नेव्हिगेट','नेविगेट','navigate','directions','नकाशा','रस्ता','maps'],['to','go','show','me','the','for','get','ला','चा','चे','ची','कडे','मला','दाखवा','जायचं','जायचे','साठी','का','को','दिखाओ','जाना','है']);
+            if(d)return openUrl('https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(d),T('नकाशावर '+d+' शोधतो','मैप्स में '+d+' खोज रहा हूँ','Searching '+d+' on maps'))}
+           if(H('किती वाजले','वेळ काय','what time',"what's the time",'कितने बजे','समय क्या','टाइम क्या','time kya')){
+            const f=new Date().toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit'});return T('आत्ता वेळ '+f+' आहे','अभी समय '+f+' है','It is '+f)}
+           if(H('तारीख',"today's date",'what date','what day','कोणता दिवस')){
+            const f=new Date().toLocaleDateString(lang(),{weekday:'long',day:'numeric',month:'long',year:'numeric'});return T('आज '+f+' आहे','आज '+f+' है','Today is '+f)}
+           return null}
+
+          /* ---- AI (Gemini / Anthropic sk-ant- / OpenAI sk-) + web search ---- */
+          const SYS=()=>"You are JARVIS, a fast, friendly personal voice assistant. Reply in the same language the user speaks (Marathi, Hindi or English). Answers are spoken aloud: keep them to 1-3 short sentences, no markdown, no lists, no links. Use web search for anything current: news, weather, sports scores, prices, today's events. Address the user as 'sir' when natural. Current date and time: "+new Date().toString();
+          async function call(key,msgs,online){
+           let url,h={'content-type':'application/json'},b,get;
+           if(key.startsWith('sk-ant-')){url='https://api.anthropic.com/v1/messages';h['x-api-key']=key;h['anthropic-version']='2023-06-01';h['anthropic-dangerous-direct-browser-access']='true';
+            b={model:'claude-haiku-4-5',max_tokens:800,system:SYS(),messages:msgs};if(online)b.tools=[{type:'web_search_20250305',name:'web_search',max_uses:3}];
+            get=j=>j.content.filter(x=>x.type==='text').map(x=>x.text).join('')}
+           else if(key.startsWith('sk-')){url='https://api.openai.com/v1/chat/completions';h.Authorization='Bearer '+key;
+            b={model:online?'gpt-4o-mini-search-preview':'gpt-4o-mini',messages:[{role:'system',content:SYS()},...msgs]};get=j=>j.choices[0].message.content}
+           else{url=`https://generativelanguage.googleapis.com/v1beta/models/${cfg().model}:generateContent`;h['x-goog-api-key']=key;
+            b={system_instruction:{parts:[{text:SYS()}]},contents:msgs.map(m=>({role:m.role==='user'?'user':'model',parts:[{text:m.content}]}))};if(online)b.tools=[{google_search:{}}];
+            get=j=>(j.candidates?.[0]?.content?.parts||[]).map(p=>p.text||'').join('')}
+           const r=await fetch(url,{method:'POST',headers:h,body:JSON.stringify(b)}),j=await r.json().catch(()=>({}));
+           if(!r.ok){const e=new Error(j.error?.message||'HTTP '+r.status);e.code=r.status;throw e}
+           return get(j).trim()||'(रिकामं उत्तर आलं)'}
+          async function callApi(key,m){try{return await call(key,m,true)}catch(e){if([400,403,404].includes(e.code))return call(key,m,false);throw e}}
+          async function ask(q){
+           if(!power||!q.trim())return;chats++;$('#barTxt').textContent='"'+q+'"';
+           const l=await local(q);if(l){show(l);speak(l);return}
+           const key=cfg().key;
+           if(!key){show('Sir, API key सेट केलेली नाही. Settings उघडून key टाका.');$('#modal').style.display='grid';if(clapMode)setTimeout(startClap,500);return}
+           show('…');hist.push({role:'user',content:q});
+           const m=hist.slice(-12);while(m.length&&m[0].role!=='user')m.shift();
+           try{const a=await callApi(key,m);hist.push({role:'assistant',content:a});saveHist();show(a);speak(a)}
+           catch(e){hist.pop();show('Error: '+e.message);notify('AI error: '+e.message.slice(0,50));if(clapMode)setTimeout(startClap,500)}}
+          $('#cmd').addEventListener('keydown',e=>{if(e.key==='Enter'){const v=e.target.value;e.target.value='';ask(v)}});
+          $('#reply').onclick=e=>{if(e.target.tagName==='A')return;$('#reply').style.display='none';stopTTS()};
+          chips();
+
+          /* ---- quick access ---- */
+          $('#qHome').onclick=()=>{hist=[];saveHist();$('#reply').style.display='none';$('#barTxt').textContent='"I\'m JARVIS. How can I help you today?"';stopTTS()};
+          $('#qRep').onclick=()=>show(`JARVIS Report\nCPU: ${Math.round(cpu)}%  RAM: ${Math.round(ram)}%\nNetwork: ${navigator.onLine?'Connected':'Offline'}\nCommands this session: ${chats}\nModel: ${cfg().model}\nAPI key: ${cfg().key?'set':'missing'}`);
+          $('#qExit').onclick=()=>{if(NA){Android.quit();return}power=!power;const o=$('#online');o.textContent=power?'ONLINE':'OFFLINE';o.className=power?'':'off';
+           if(!power){stopClap();rec&&rec.stop();stopTTS();$('#barTxt').textContent='"JARVIS shutting down…"'}else $('#barTxt').textContent='"I\'m JARVIS. How can I help you today?"'};
+          $('#qSet').onclick=()=>{const c=cfg();$('#kKey').value=c.key;$('#kModel').value=c.model;$('#kLang').value=c.lang;$('#modal').style.display='grid'};
+          $('#kClose').onclick=()=>$('#modal').style.display='none';
+          $('#kSave').onclick=()=>{LS.jv_key=$('#kKey').value.trim();LS.jv_model=$('#kModel').value.trim()||'gemini-2.5-flash';LS.jv_lang=$('#kLang').value;
+           $('#modal').style.display='none';aiStatus();notify('Settings saved');};
+          if(!cfg().key){notify('Settings मध्ये Gemini API key टाका');}
+          /* ---- Android bridge callbacks (APK मधून येणारे) ---- */
+          window.nativeListenStart=()=>setListen(true);
+          window.nativeListenEnd=()=>setListen(false);
+          window.nativeResult=t=>{setListen(false);ask(t)};
+          window.nativeError=c=>{setListen(false);notify('ऐकू आलं नाही ('+c+')');if(clapMode)setTimeout(startClap,500)};
+          window.nativeSpeakDone=()=>afterSpeech();
+          window.nativeClap=()=>{clapRun=false;onClap()};
+          window.nativeClapDenied=()=>{clapRun=false;clapMode=false;chips();notify('टाळीसाठी माइक परवानगी द्या')};
+          window.nativeResume=()=>{if(clapMode){clapRun=false;setTimeout(startClap,500)}};
+          </script>
+          </body>
+          </html>
           EOF_JARVIS
       - uses: actions/setup-java@v4
         with:
